@@ -1,0 +1,3462 @@
+# -*- coding: utf-8 -*-
+"""
+火星探路者号二维流场PINN模型（带圆角飞行器区域设为0版）- XGBoost温度校正增强版
+作者：AI助手
+版本：7.0.3 - PINN+XGBoost级联校正系统 - 完整可视化版
+修复版本：恢复所有可视化功能，确保所有图表都能正常生成
+"""
+
+import numpy as np
+import tensorflow as tf
+from tensorflow import keras
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+import pandas as pd
+import os
+import json
+import re
+import tkinter as tk
+from tkinter import filedialog
+from tkinter import messagebox
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+from scipy.interpolate import griddata
+from scipy.spatial import ConvexHull, Delaunay, KDTree
+import warnings
+import pickle
+import xgboost as xgb
+from sklearn.preprocessing import StandardScaler, PolynomialFeatures
+from sklearn.model_selection import KFold, train_test_split
+import time
+
+warnings.filterwarnings('ignore')
+
+plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
+plt.rcParams['axes.unicode_minus'] = False
+
+np.random.seed(42)
+tf.random.set_seed(42)
+xgb.set_config(verbosity=0)
+
+output_dir = 'mars2d_pinn_xgboost_cascaded_v6'
+os.makedirs(output_dir, exist_ok=True)
+print(f"📁 结果将保存到: {output_dir}")
+
+DEFAULT_MULTI_HEIGHT_FILES = [
+    (21000.0, r"C:\Users\Administrator\Desktop\height_21000.txt"),
+    (24000.0, r"C:\Users\Administrator\Desktop\height_24000.txt"),
+    (27000.0, r"C:\Users\Administrator\Desktop\height_27000.txt"),
+    (30000.0, r"C:\Users\Administrator\Desktop\height_30000.txt"),
+    (33000.0, r"C:\Users\Administrator\Desktop\height_33000.txt"),
+    (35000.0, r"C:\Users\Administrator\Desktop\height_35000.txt"),
+]
+
+FLIGHT_VEHICLE_BOUNDARY = [
+    [0, 0],
+    [1500, 0],
+    [1500, 297],
+    [500, 1324.6],
+]
+
+
+def create_rounded_corner_points():
+    points = []
+    center_x, center_y = 500, 1258.6
+    radius = 66
+    angles = np.linspace(180, 90, 15)
+
+    for angle in angles:
+        rad = np.deg2rad(angle)
+        x = center_x + radius * np.cos(rad)
+        y = center_y + radius * np.sin(rad)
+        points.append([x, y])
+
+    return points
+
+
+rounded_corner_points = create_rounded_corner_points()
+FLIGHT_VEHICLE_BOUNDARY.extend(rounded_corner_points)
+FLIGHT_VEHICLE_BOUNDARY.append([434, 1258.6])
+FLIGHT_VEHICLE_BOUNDARY.append([0, 0])
+
+print("✅ 带圆角飞行器坐标定义加载完成")
+print(f"   飞行器边界总顶点数: {len(FLIGHT_VEHICLE_BOUNDARY)}")
+print(f"   左上角圆角半径: 66mm")
+
+
+# ============================ 自定义层和损失函数定义（可直接替换版） ============================
+
+
+class PhysicsFeaturesLayer(keras.layers.Layer):
+    """自定义物理特征层，固定处理多高度条件输入 [x, y, h]"""
+
+    def __init__(self, **kwargs):
+        super(PhysicsFeaturesLayer, self).__init__(**kwargs)
+
+    def call(self, coords):
+        x = coords[:, 0:1]
+        y = coords[:, 1:2]
+        h = coords[:, 2:3]
+        sin_x = tf.sin(0.01 * x)
+        cos_y = tf.cos(0.01 * y)
+        return tf.concat([x, y, h, sin_x, cos_y], axis=1)
+
+    def compute_output_shape(self, input_shape):
+        return (input_shape[0], 5)
+
+    def get_config(self):
+        return super(PhysicsFeaturesLayer, self).get_config()
+
+
+class MarsPhysicsConfig:
+
+    def __init__(self):
+        self.gamma = 1.29
+        self.R = 188.92
+        self.cp = self.gamma * self.R / (self.gamma - 1.0)
+        self.mu = 1.0e-5
+        self.k = 0.015
+        self.eps = 1e-8
+
+
+
+MARS_PHYS = MarsPhysicsConfig()
+
+
+def mu_of_T(T):
+    """温度相关黏度（近似Sutherland形式）"""
+    T = tf.clip_by_value(tf.cast(T, tf.float32), 50.0, 5000.0)
+    T_ref = tf.constant(273.15, dtype=tf.float32)
+    mu_ref = tf.constant(MARS_PHYS.mu, dtype=tf.float32)
+    S = tf.constant(110.4, dtype=tf.float32)
+    return mu_ref * tf.pow(T / T_ref, 1.5) * (T_ref + S) / (T + S + 1e-8)
+
+
+def k_of_T(T):
+    """温度相关导热系数（Pr近似常数）"""
+    Pr = tf.constant(0.72, dtype=tf.float32)
+    cp = tf.constant(MARS_PHYS.cp, dtype=tf.float32)
+    return cp * mu_of_T(T) / Pr
+
+
+def safe_positive(x, min_value=1e-6):
+    return tf.nn.softplus(x) + min_value
+
+
+def custom_weighted_loss(y_true, y_pred,
+                         pressure_weight=1.0,
+                         velocity_weight=1.0,
+                         temperature_weight=3.0,
+                         mach_weight=1.0):
+    """适配输出顺序: [p, u, v, T, M]"""
+    p_true, u_true, v_true, T_true, M_true = tf.split(y_true, 5, axis=1)
+    p_pred, u_pred, v_pred, T_pred, M_pred = tf.split(y_pred, 5, axis=1)
+    loss_p = pressure_weight * tf.reduce_mean(tf.square(p_true - p_pred))
+    loss_u = velocity_weight * tf.reduce_mean(tf.square(u_true - u_pred))
+    loss_v = velocity_weight * tf.reduce_mean(tf.square(v_true - v_pred))
+    loss_T = temperature_weight * tf.reduce_mean(tf.square(T_true - T_pred))
+    loss_M = mach_weight * tf.reduce_mean(tf.square(M_true - M_pred))
+    return loss_p + loss_u + loss_v + loss_T + loss_M
+
+
+def custom_weighted_loss_wrapper(temperature_weight=3.0, velocity_weight=1.0):
+    def loss(y_true, y_pred):
+        return custom_weighted_loss(
+            y_true, y_pred,
+            pressure_weight=1.0,
+            velocity_weight=velocity_weight,
+            temperature_weight=temperature_weight,
+            mach_weight=1.0
+        )
+    return loss
+
+
+class WeightedPhysicsLoss:
+    """兼容旧模型加载；新训练流程不再依赖它"""
+
+    def __init__(self, temperature_weight=2.0, physics_weight=0.0):
+        self.temperature_weight = temperature_weight
+        self.physics_weight = physics_weight
+
+    def __call__(self, y_true, y_pred):
+        return custom_weighted_loss(
+            y_true, y_pred,
+            pressure_weight=1.0,
+            velocity_weight=1.0,
+            temperature_weight=self.temperature_weight,
+            mach_weight=1.0
+        )
+
+    def get_config(self):
+        return {'temperature_weight': self.temperature_weight, 'physics_weight': self.physics_weight}
+
+
+class XGBoostTemperatureCorrector:
+    """XGBoost温度二次校正模型（增强版，适配[p,u,v,T,M]输出）"""
+
+    def __init__(self, use_gpu=False, debug=False):
+        self.model = None
+        self.scaler_x = StandardScaler()
+        self.scaler_y = StandardScaler()
+        self.use_gpu = use_gpu
+        self.debug = debug
+        self.feature_importance = None
+        self.training_history = []
+        self.best_iteration = 0
+        self.feature_names = None
+
+    def _create_enhanced_features(self, X, y_pred):
+        print("   创建增强特征集...")
+        base_cols = [X[:, 0], X[:, 1]]
+        feature_names = ['x', 'y']
+        if X.shape[1] >= 3:
+            base_cols.append(X[:, 2])
+            feature_names.append('height')
+        base_cols.extend([y_pred[:, 0], y_pred[:, 1], y_pred[:, 2], y_pred[:, 3], y_pred[:, 4]])
+        feature_names.extend(['pressure', 'u', 'v', 'temp_pred', 'mach'])
+        features = np.column_stack(base_cols)
+        additional_features = []
+        T_pred = y_pred[:, 3]
+        M_pred = y_pred[:, 4]
+        p_pred = y_pred[:, 0]
+        u_pred = y_pred[:, 1]
+        v_pred = y_pred[:, 2]
+        vel_mag = np.sqrt(u_pred ** 2 + v_pred ** 2 + 1e-10)
+        additional_features.append(T_pred ** 2); feature_names.append('temp_square')
+        additional_features.append(np.sqrt(np.abs(T_pred) + 1e-10)); feature_names.append('temp_sqrt')
+        additional_features.append(np.log1p(np.abs(T_pred))); feature_names.append('temp_log')
+        additional_features.append(np.sin(0.01 * T_pred)); feature_names.append('temp_sin')
+        additional_features.append(p_pred * T_pred); feature_names.append('pressure_temp_interaction')
+        additional_features.append(M_pred * T_pred); feature_names.append('mach_temp_interaction')
+        additional_features.append(vel_mag * T_pred); feature_names.append('velocitymag_temp_interaction')
+        additional_features.append(X[:, 0] * T_pred); feature_names.append('x_temp_interaction')
+        additional_features.append(X[:, 1] * T_pred); feature_names.append('y_temp_interaction')
+        if X.shape[1] >= 3:
+            additional_features.append(X[:, 2] * T_pred); feature_names.append('h_temp_interaction')
+            additional_features.append(X[:, 2] * M_pred); feature_names.append('h_mach_interaction')
+        center_x, center_y = 500, 1258.6
+        dist_to_center = np.sqrt((X[:, 0] - center_x) ** 2 + (X[:, 1] - center_y) ** 2)
+        additional_features.append(dist_to_center); feature_names.append('dist_to_center')
+        additional_features.append(dist_to_center ** 2); feature_names.append('dist_to_center_square')
+        additional_features.append(1.0 / (dist_to_center + 1.0)); feature_names.append('dist_to_center_inv')
+        dist_to_leading_edge = np.abs(X[:, 1])
+        additional_features.append(dist_to_leading_edge); feature_names.append('dist_to_leading_edge')
+        in_shock_layer = ((X[:, 0] > 450) & (X[:, 0] < 550) & (X[:, 1] > 1200) & (X[:, 1] < 1400))
+        additional_features.append(in_shock_layer.astype(float)); feature_names.append('in_shock_layer')
+        in_boundary_layer = (X[:, 1] < 300)
+        additional_features.append(in_boundary_layer.astype(float)); feature_names.append('in_boundary_layer')
+        in_freestream = (X[:, 1] > 2000)
+        additional_features.append(in_freestream.astype(float)); feature_names.append('in_freestream')
+        print("   计算局部统计特征...")
+        if len(X) > 100:
+            tree = KDTree(X)
+            _, indices = tree.query(X, k=min(10, len(X)))
+            local_temp_mean, local_temp_std, local_temp_grad = [], [], []
+            for i in range(len(X)):
+                neighbors_temp = T_pred[indices[i]]
+                neighbor_coords = X[indices[i]]
+                local_temp_mean.append(np.mean(neighbors_temp))
+                local_temp_std.append(np.std(neighbors_temp))
+                if len(neighbors_temp) > 3:
+                    try:
+                        grad_x = np.polyfit(neighbor_coords[:, 0], neighbors_temp, 1)[0]
+                        grad_y = np.polyfit(neighbor_coords[:, 1], neighbors_temp, 1)[0]
+                        local_temp_grad.append(np.sqrt(grad_x ** 2 + grad_y ** 2))
+                    except Exception:
+                        local_temp_grad.append(0.0)
+                else:
+                    local_temp_grad.append(0.0)
+            additional_features.append(local_temp_mean); feature_names.append('local_temp_mean')
+            additional_features.append(local_temp_std); feature_names.append('local_temp_std')
+            additional_features.append(local_temp_grad); feature_names.append('local_temp_grad')
+        else:
+            additional_features.extend([np.zeros(len(X)), np.zeros(len(X)), np.zeros(len(X))])
+            feature_names.extend(['local_temp_mean', 'local_temp_std', 'local_temp_grad'])
+        gamma = MARS_PHYS.gamma
+        total_temp = T_pred * (1 + (gamma - 1) / 2 * M_pred ** 2)
+        additional_features.append(total_temp); feature_names.append('total_temp_estimate')
+        temp_min, temp_max = np.min(T_pred), np.max(T_pred)
+        temp_range = temp_max - temp_min if temp_max > temp_min else 1.0
+        dimensionless_temp = (T_pred - temp_min) / temp_range
+        additional_features.append(dimensionless_temp); feature_names.append('dimensionless_temp')
+        additional_features.append(vel_mag); feature_names.append('velocity_magnitude')
+        additional_features.append(u_pred * v_pred); feature_names.append('u_v_interaction')
+        all_features = np.column_stack([features, np.column_stack(additional_features)])
+        self.feature_names = feature_names
+        return all_features
+
+    def train(self, X, y_pred, y_true, val_ratio=0.2, n_folds=3):
+        print(f"🔧 训练XGBoost温度校正模型（{n_folds}折交叉验证）...")
+        start_time = time.time()
+        features = self._create_enhanced_features(X, y_pred)
+        error = y_true - y_pred[:, 3]
+        original_mae = np.mean(np.abs(error))
+        original_rmse = np.sqrt(np.mean(error ** 2))
+        X_scaled = self.scaler_x.fit_transform(features)
+        y_scaled = self.scaler_y.fit_transform(error.reshape(-1, 1)).ravel()
+        if n_folds > 1 and len(X) > 100:
+            kf = KFold(n_splits=n_folds, shuffle=True, random_state=42)
+            cv_scores, fold_models = [], []
+            for fold, (train_idx, val_idx) in enumerate(kf.split(X_scaled), 1):
+                X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
+                y_train, y_val = y_scaled[train_idx], y_scaled[val_idx]
+                params = self._get_xgboost_params(fold)
+                dtrain = xgb.DMatrix(X_train, label=y_train, feature_names=self.feature_names)
+                dval = xgb.DMatrix(X_val, label=y_val, feature_names=self.feature_names)
+                model = xgb.train(params, dtrain, num_boost_round=1000, evals=[(dtrain, f'train_fold{fold}'), (dval, f'val_fold{fold}')], early_stopping_rounds=50, verbose_eval=False)
+                val_pred = model.predict(dval)
+                val_mae = np.mean(np.abs(val_pred - y_val))
+                val_rmse = np.sqrt(np.mean((val_pred - y_val) ** 2))
+                cv_scores.append({'fold': fold, 'mae': val_mae, 'rmse': val_rmse, 'best_iteration': model.best_iteration})
+                fold_models.append(model)
+            best_fold_idx = int(np.argmin([s['mae'] for s in cv_scores]))
+            self.model = fold_models[best_fold_idx]
+            self.best_iteration = cv_scores[best_fold_idx]['best_iteration']
+        else:
+            if val_ratio > 0:
+                X_train, X_val, y_train, y_val = train_test_split(X_scaled, y_scaled, test_size=val_ratio, random_state=42)
+            else:
+                X_train, y_train = X_scaled, y_scaled
+                X_val, y_val = X_scaled, y_scaled
+            params = self._get_xgboost_params()
+            dtrain = xgb.DMatrix(X_train, label=y_train, feature_names=self.feature_names)
+            dval = xgb.DMatrix(X_val, label=y_val, feature_names=self.feature_names)
+            self.model = xgb.train(params, dtrain, num_boost_round=1000, evals=[(dtrain, 'train'), (dval, 'val')], early_stopping_rounds=50, verbose_eval=False)
+            self.best_iteration = self.model.best_iteration
+        self.feature_importance = self.model.get_score(importance_type='gain')
+        all_pred_error_scaled = self.model.predict(xgb.DMatrix(X_scaled, feature_names=self.feature_names))
+        all_pred_error = self.scaler_y.inverse_transform(all_pred_error_scaled.reshape(-1, 1)).ravel()
+        corrected_temp = y_pred[:, 3] + all_pred_error
+        corrected_mae = np.mean(np.abs(corrected_temp - y_true))
+        corrected_rmse = np.sqrt(np.mean((corrected_temp - y_true) ** 2))
+        mae_improvement = 100 * (original_mae - corrected_mae) / max(original_mae, 1e-10)
+        rmse_improvement = 100 * (original_rmse - corrected_rmse) / max(original_rmse, 1e-10)
+        r2_original = r2_score(y_true, y_pred[:, 3])
+        r2_corrected = r2_score(y_true, corrected_temp)
+        r2_improvement = r2_corrected - r2_original
+        training_time = time.time() - start_time
+        print("\n✅ XGBoost校正模型训练完成")
+        print(f"   训练时间: {training_time:.1f}秒")
+        print(f"   最佳迭代次数: {self.best_iteration}")
+        print(f"\n📊 性能对比:")
+        print(f"   原始MAE: {original_mae:.4f} → 校正后MAE: {corrected_mae:.4f} (提升: {mae_improvement:.1f}%)")
+        print(f"   原始RMSE: {original_rmse:.4f} → 校正后RMSE: {corrected_rmse:.4f} (提升: {rmse_improvement:.1f}%)")
+        print(f"   原始R²: {r2_original:.6f} → 校正后R²: {r2_corrected:.6f} (提升: {r2_improvement:.6f})")
+        self.training_history.append({'timestamp': pd.Timestamp.now().isoformat(), 'original_mae': original_mae, 'corrected_mae': corrected_mae, 'original_r2': r2_original, 'corrected_r2': r2_corrected, 'improvement': mae_improvement, 'best_iteration': self.best_iteration, 'feature_importance': self.feature_importance})
+        return self
+
+    def _get_xgboost_params(self, fold=1):
+        base_params = {'objective': 'reg:squarederror', 'eval_metric': ['rmse', 'mae'], 'learning_rate': 0.01, 'max_depth': 8, 'min_child_weight': 1, 'subsample': 0.9, 'colsample_bytree': 0.9, 'reg_alpha': 0.01, 'reg_lambda': 0.5, 'gamma': 0.0, 'seed': 42 + fold, 'n_jobs': -1, 'verbosity': 0, 'n_estimators': 2000, 'early_stopping_rounds': 100}
+        if self.use_gpu:
+            base_params.update({'tree_method': 'gpu_hist', 'predictor': 'gpu_predictor'})
+        return base_params
+
+    def _print_feature_importance(self, top_n=15):
+        if self.feature_importance:
+            print(f"\n📊 特征重要性 (Top {top_n}):")
+            print("-" * 50)
+            sorted_features = sorted(self.feature_importance.items(), key=lambda x: x[1], reverse=True)
+            for i, (feature_key, importance) in enumerate(sorted_features[:top_n]):
+                try:
+                    feature_idx = int(feature_key.replace('f', ''))
+                    feature_name = self.feature_names[feature_idx] if feature_idx < len(self.feature_names) else f"特征{feature_idx}"
+                except Exception:
+                    feature_name = feature_key
+                print(f"   {i + 1:2d}. {feature_name:30s} : {importance:.4f}")
+
+    def predict_error(self, X, y_pred):
+        if self.model is None:
+            print("⚠️ 校正模型未训练，返回零误差")
+            return np.zeros(len(X))
+        features = self._create_enhanced_features(X, y_pred)
+        X_scaled = self.scaler_x.transform(features)
+        dmatrix = xgb.DMatrix(X_scaled, feature_names=self.feature_names)
+        error_scaled = self.model.predict(dmatrix)
+        return self.scaler_y.inverse_transform(error_scaled.reshape(-1, 1)).ravel()
+
+    def correct(self, X, y_pred, correction_strength=1.0, apply_constraints=True):
+        error = self.predict_error(X, y_pred)
+        y_corrected = y_pred.copy()
+        y_corrected[:, 3] += error * correction_strength
+        if apply_constraints:
+            y_corrected[:, 3] = np.maximum(y_corrected[:, 3], 1.0)
+            temp_min = np.min(y_pred[:, 3]) * 0.5
+            temp_max = np.max(y_pred[:, 3]) * 1.5
+            y_corrected[:, 3] = np.clip(y_corrected[:, 3], temp_min, temp_max)
+        return y_corrected
+
+    def save(self, path):
+        model_data = {'model_bytes': self.model.save_raw() if self.model else None, 'scaler_x': self.scaler_x, 'scaler_y': self.scaler_y, 'feature_importance': self.feature_importance, 'feature_names': self.feature_names, 'training_history': self.training_history, 'best_iteration': self.best_iteration, 'use_gpu': self.use_gpu}
+        with open(path, 'wb') as f:
+            pickle.dump(model_data, f)
+        print(f"✅ XGBoost校正模型保存到: {path}")
+
+    def load(self, path):
+        with open(path, 'rb') as f:
+            model_data = pickle.load(f)
+        self.scaler_x = model_data['scaler_x']
+        self.scaler_y = model_data['scaler_y']
+        self.feature_importance = model_data['feature_importance']
+        self.feature_names = model_data['feature_names']
+        self.training_history = model_data['training_history']
+        self.best_iteration = model_data['best_iteration']
+        self.use_gpu = model_data['use_gpu']
+        if model_data['model_bytes']:
+            self.model = xgb.Booster()
+            self.model.load_model(model_data['model_bytes'])
+        print(f"✅ XGBoost校正模型从 {path} 加载完成")
+        return self
+
+    def evaluate_correction_effect(self, X, y_pred, y_true):
+        print("\n🔍 评估校正效果...")
+        y_corrected = self.correct(X, y_pred)
+        original_errors = y_true - y_pred[:, 3]
+        corrected_errors = y_true - y_corrected[:, 3]
+        metrics = {'original': {'mae': np.mean(np.abs(original_errors)), 'rmse': np.sqrt(np.mean(original_errors ** 2)), 'r2': r2_score(y_true, y_pred[:, 3]), 'max_error': np.max(np.abs(original_errors)), 'mean_error': np.mean(original_errors)}, 'corrected': {'mae': np.mean(np.abs(corrected_errors)), 'rmse': np.sqrt(np.mean(corrected_errors ** 2)), 'r2': r2_score(y_true, y_corrected[:, 3]), 'max_error': np.max(np.abs(corrected_errors)), 'mean_error': np.mean(corrected_errors)}}
+        for key in ['mae', 'rmse']:
+            metrics['improvement_' + key] = 100 * (metrics['original'][key] - metrics['corrected'][key]) / max(metrics['original'][key], 1e-10)
+        metrics['improvement_r2'] = metrics['corrected']['r2'] - metrics['original']['r2']
+        self._plot_error_comparison(original_errors, corrected_errors)
+        return metrics
+
+
+# ============================ 原PINN代码的所有函数保持不变 ============================
+
+
+
+def infer_height_from_filename(file_path):
+    """从文件名推断高度，优先匹配 21000 / 21km / 21_km 等形式"""
+    base = os.path.basename(str(file_path)).lower()
+    patterns = [
+        r'(\d{5})',
+        r'(\d+(?:\.\d+)?)\s*km',
+        r'(\d+(?:\.\d+)?)_?km',
+    ]
+    for pat in patterns:
+        m = re.search(pat, base)
+        if m:
+            val = float(m.group(1))
+            return val if val > 1000 else val * 1000.0
+    return None
+
+
+def build_height_augmented_input(X_xy, height_value):
+    X_xy = np.asarray(X_xy, dtype=np.float32)
+    h_col = np.full((len(X_xy), 1), float(height_value), dtype=np.float32)
+    return np.hstack([X_xy, h_col])
+
+
+def load_multi_height_data(file_configs=None):
+    """批量加载多高度样本，返回 X=[x,y,h], Y=[p,u,v,T,M]"""
+    if file_configs is None:
+        file_configs = DEFAULT_MULTI_HEIGHT_FILES
+
+    if not file_configs:
+        print("ℹ️ 未配置 DEFAULT_MULTI_HEIGHT_FILES，回退到单文件模式")
+        X_xy, Y = load_specific_columns_data()
+        if X_xy is None:
+            return None, None
+        inferred_h = 33000.0
+        print(f"   使用默认高度: {inferred_h:.1f} m")
+        return build_height_augmented_input(X_xy, inferred_h), Y
+
+    X_list, Y_list = [], []
+    for height_value, file_path in file_configs:
+        if not os.path.exists(file_path):
+            print(f"⚠️ 跳过不存在的文件: {file_path}")
+            continue
+        print(f"\n📂 加载高度样本: h={height_value:.1f} m, 文件={file_path}")
+        X_xy, Y = load_specific_columns_data(file_path)
+        X_h = build_height_augmented_input(X_xy, height_value)
+        X_list.append(X_h)
+        Y_list.append(Y)
+
+    if not X_list:
+        raise FileNotFoundError("未成功加载任何多高度样本文件，请检查 DEFAULT_MULTI_HEIGHT_FILES 配置。")
+
+    X_all = np.vstack(X_list)
+    Y_all = np.vstack(Y_list)
+    print(f"✅ 多高度数据加载完成: X={X_all.shape}, Y={Y_all.shape}")
+    return X_all, Y_all
+
+def select_data_file():
+    """交互式选择数据文件"""
+    print("\n📂 请选择数据文件...")
+
+    # 创建隐藏的Tkinter根窗口
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes('-topmost', True)
+
+    # 设置文件对话框
+    file_types = [
+        ('文本文件', '*.txt'),
+        ('所有文件', '*.*')
+    ]
+
+    # 设置初始目录为当前目录
+    initial_dir = os.getcwd()
+
+    # 弹出文件选择对话框
+    file_path = filedialog.askopenfilename(
+        title='选择流场数据文件',
+        initialdir=initial_dir,
+        filetypes=file_types
+    )
+
+    # 关闭根窗口
+    root.destroy()
+
+    if file_path:
+        print(f"✅ 已选择文件: {file_path}")
+        return file_path
+    else:
+        print("⚠️ 未选择文件，将使用默认文件名'tempFD.txt'")
+
+        if os.path.exists('tempFD.txt'):
+            print("✅ 找到默认文件 'tempFD.txt'")
+            return 'tempFD.txt'
+        else:
+            print("⚠️ 未找到默认文件 'tempFD.txt'，将使用演示数据")
+            return None
+
+
+def load_specific_columns_data(file_path=None):
+    """加载数据文件，提取: x, y, u, v, T, p, M"""
+    if file_path is None:
+        file_path = select_data_file()
+    if file_path is None:
+        print("🔧 使用演示数据进行训练")
+        return generate_demo_data()
+    if not os.path.exists(file_path):
+        print(f"❌ 数据文件 {file_path} 不存在")
+        print("⚠️ 使用演示数据进行训练")
+        return generate_demo_data()
+    print(f"📂 正在读取数据文件: {file_path}")
+    print("📋 提取指定列:")
+    print("   - x坐标: 第1列")
+    print("   - y坐标: 第2列")
+    print("   - u速度: 第3列")
+    print("   - v速度: 第4列")
+    print("   - 温度: 第5列")
+    print("   - 压力: 第9列")
+    print("   - 马赫数: 第12列")
+    try:
+        with open(file_path, 'r') as f:
+            lines = f.readlines()
+        data_rows = []
+        skipped_lines = 0
+        max_columns_needed = 12
+        for line_num, line in enumerate(lines):
+            line = line.strip()
+            if not line or line.startswith('#') or line.startswith('ZONE') or line.startswith('TITLE'):
+                skipped_lines += 1
+                continue
+            line = line.replace('D', 'E').replace('d', 'e')
+            parts = line.split()
+            if len(parts) < max_columns_needed:
+                if line_num + 1 < len(lines):
+                    next_line = lines[line_num + 1].strip().replace('D', 'E').replace('d', 'e')
+                    parts.extend(next_line.split())
+                if len(parts) < max_columns_needed:
+                    skipped_lines += 1
+                    continue
+            try:
+                x = float(parts[0]); y = float(parts[1]); u = float(parts[2]); v = float(parts[3]); temperature = float(parts[4]); pressure = float(parts[8]); mach = float(parts[11])
+                vals = [x, y, u, v, temperature, pressure, mach]
+                if not np.all(np.isfinite(vals)):
+                    skipped_lines += 1
+                    continue
+                data_rows.append([x, y, pressure, u, v, temperature, mach])
+            except (ValueError, IndexError):
+                skipped_lines += 1
+                continue
+        if not data_rows:
+            print("❌ 没有提取到有效数据")
+            return generate_demo_data()
+        data = np.array(data_rows, dtype=np.float32)
+        X = data[:, :2]
+        Y = data[:, 2:]
+        print(f"✅ 数据提取成功!")
+        print(f"   总行数: {len(lines)}")
+        print(f"   跳过的行数: {skipped_lines}")
+        print(f"   有效数据行数: {len(data)}")
+        print(f"   输入 X 形状: {X.shape}")
+        print(f"   输出 Y 形状: {Y.shape}")
+        print("   输出顺序: [pressure, u, v, temperature, mach]")
+        print("\n📊 数据统计:")
+        print(f"   x坐标: [{X[:, 0].min():.6f}, {X[:, 0].max():.6f}], 均值={X[:, 0].mean():.6f}")
+        print(f"   y坐标: [{X[:, 1].min():.6f}, {X[:, 1].max():.6f}], 均值={X[:, 1].mean():.6f}")
+        print(f"   压力: [{Y[:, 0].min():.6f}, {Y[:, 0].max():.6f}], 均值={Y[:, 0].mean():.6f}")
+        print(f"   u速度: [{Y[:, 1].min():.6f}, {Y[:, 1].max():.6f}], 均值={Y[:, 1].mean():.6f}")
+        print(f"   v速度: [{Y[:, 2].min():.6f}, {Y[:, 2].max():.6f}], 均值={Y[:, 2].mean():.6f}")
+        print(f"   温度: [{Y[:, 3].min():.6f}, {Y[:, 3].max():.6f}], 均值={Y[:, 3].mean():.6f}")
+        print(f"   马赫数: [{Y[:, 4].min():.6f}, {Y[:, 4].max():.6f}], 均值={Y[:, 4].mean():.6f}")
+        check_data_quality(X, Y)
+        return X, Y
+    except Exception as e:
+        print(f"❌ 加载数据时出错: {e}")
+        import traceback
+        traceback.print_exc()
+        print("⚠️ 使用演示数据进行训练")
+        return generate_demo_data()
+
+
+def validate_vehicle_coordinates():
+    print("\n🔍 验证带圆角飞行器坐标定义...")
+    vehicle_poly = np.array(FLIGHT_VEHICLE_BOUNDARY)
+
+    if len(vehicle_poly) < 3:
+        print("❌ 飞行器多边形至少需要3个顶点")
+        return False
+
+    if not np.array_equal(vehicle_poly[0], vehicle_poly[-1]):
+        print("⚠️ 飞行器多边形未闭合，自动闭合...")
+        vehicle_poly = np.vstack([vehicle_poly, vehicle_poly[0]])
+        FLIGHT_VEHICLE_BOUNDARY.append(FLIGHT_VEHICLE_BOUNDARY[0])
+
+    vehicle_bbox = [vehicle_poly[:, 0].min(), vehicle_poly[:, 0].max(),
+                    vehicle_poly[:, 1].min(), vehicle_poly[:, 1].max()]
+
+    rounded_points = vehicle_poly[-16:-1]
+
+    print("📊 飞行器坐标范围统计:")
+    print(f"   飞行器: x=[{vehicle_bbox[0]:.2f}, {vehicle_bbox[1]:.2f}], y=[{vehicle_bbox[2]:.2f}, {vehicle_bbox[3]:.2f}]")
+    if len(rounded_points) > 0:
+        print(f"   左上角圆角范围: x=[{rounded_points[:, 0].min():.2f}, {rounded_points[:, 0].max():.2f}], y=[{rounded_points[:, 1].min():.2f}, {rounded_points[:, 1].max():.2f}]")
+
+    if len(rounded_points) >= 3:
+        center_estimate = [500, 1258.6]
+        distances = np.sqrt((rounded_points[:, 0] - center_estimate[0]) ** 2 +
+                            (rounded_points[:, 1] - center_estimate[1]) ** 2)
+        avg_radius = distances.mean()
+        print(f"   左上角圆角估算半径: {avg_radius:.1f}mm")
+        print(f"   圆角圆心位置: ({center_estimate[0]:.1f}, {center_estimate[1]:.1f})")
+
+    print("✅ 带圆角飞行器坐标定义验证通过")
+    return True
+
+
+def check_data_quality(X, Y):
+    print("\n🔍 数据质量检查:")
+    x_nan = np.isnan(X).any()
+    y_nan = np.isnan(Y).any()
+    x_inf = np.isinf(X).any()
+    y_inf = np.isinf(Y).any()
+
+    if x_nan or y_nan:
+        print(f"⚠️ 发现NaN值: X中有{x_nan}, Y中有{y_nan}")
+
+    if x_inf or y_inf:
+        print(f"⚠️ 发现无穷大值: X中有{x_inf}, Y中有{y_inf}")
+
+    if len(X) < 100:
+        print(f"⚠️ 数据量较少（{len(X)}个点），可能影响模型性能")
+    elif len(X) < 1000:
+        print(f"✅ 数据量适中（{len(X)}个点）")
+    else:
+        print(f"✅ 数据量充足（{len(X)}个点）")
+
+    print("✅ 数据质量检查完成")
+
+
+def generate_demo_data(n_points=2000):
+    print("🔧 生成演示数据...")
+    x = np.linspace(0, 1000, 50)
+    y = np.linspace(-50, 50, 40)
+    xx, yy = np.meshgrid(x, y)
+    X = np.vstack([xx.ravel(), yy.ravel()]).T
+    r = np.sqrt((X[:, 0] - 500) ** 2 + (X[:, 1]) ** 2)
+    pressure = 600 * (0.8 + 0.2 * np.sin(0.01 * X[:, 0]) + 0.1 * np.exp(-0.0001 * r ** 2))
+    u = 800 + 50 * np.sin(0.004 * X[:, 0])
+    v = 20 * np.sin(0.003 * X[:, 1]) * np.exp(-0.000002 * X[:, 0] ** 2)
+    temp = 210 + 50 * np.exp(-0.000001 * X[:, 0] ** 2) + 30 * np.sin(0.008 * X[:, 0])
+    mach = 2.5 + 0.5 * np.sin(0.005 * X[:, 0]) * np.exp(-0.000001 * X[:, 0] ** 2)
+    Y = np.vstack([pressure, u, v, temp, mach]).T
+    print(f"📊 生成演示数据: {len(X)}个点")
+    return X[:n_points], Y[:n_points]
+
+
+
+def preprocess_data(X, Y):
+    print("\n🔧 数据预处理...")
+    X = np.asarray(X, dtype=np.float32)
+    Y = np.asarray(Y, dtype=np.float32)
+
+    input_means = X.mean(axis=0)
+    input_stds = np.maximum(X.std(axis=0), 1e-10)
+
+    X_norm = (X - input_means) / input_stds
+
+    output_means, output_stds = [], []
+    Y_norm = Y.copy()
+    for i in range(Y.shape[1]):
+        mean_val = Y[:, i].mean()
+        std_val = max(Y[:, i].std(), 1e-10)
+        output_means.append(mean_val)
+        output_stds.append(std_val)
+        Y_norm[:, i] = (Y[:, i] - mean_val) / std_val
+
+    original_ranges = {
+        'x': [float(X[:, 0].min()), float(X[:, 0].max())],
+        'y': [float(X[:, 1].min()), float(X[:, 1].max())],
+        'pressure': [float(Y[:, 0].min()), float(Y[:, 0].max())],
+        'u': [float(Y[:, 1].min()), float(Y[:, 1].max())],
+        'v': [float(Y[:, 2].min()), float(Y[:, 2].max())],
+        'temperature': [float(Y[:, 3].min()), float(Y[:, 3].max())],
+        'mach': [float(Y[:, 4].min()), float(Y[:, 4].max())]
+    }
+    if X.shape[1] >= 3:
+        original_ranges['height'] = [float(X[:, 2].min()), float(X[:, 2].max())]
+
+    norm_params = {
+        'input_means': [float(v) for v in input_means],
+        'input_stds': [float(v) for v in input_stds],
+        'output_means': [float(m) for m in output_means],
+        'output_stds': [float(s) for s in output_stds],
+        'original_ranges': original_ranges
+    }
+
+    print(f"   输入维度: {X.shape[1]}")
+    for i, name in enumerate(['x', 'y', 'h'][:X.shape[1]]):
+        print(f"   {name}: 均值={input_means[i]:.4f}, 标准差={input_stds[i]:.4f}")
+    return X_norm, Y_norm, norm_params
+
+
+def split_data(X, Y, test_ratio=0.2, val_ratio=0.1, random_state=42):
+    """划分训练/验证/测试集"""
+    print("\n🔧 划分数据集...")
+
+    X_train_val, X_test, Y_train_val, Y_test = train_test_split(
+        X, Y, test_size=test_ratio, random_state=random_state
+    )
+
+    # val_ratio 按总数据比例给出，这里换算到 train_val 内部比例
+    effective_val_ratio = val_ratio / (1.0 - test_ratio)
+    X_train, X_val, Y_train, Y_val = train_test_split(
+        X_train_val, Y_train_val, test_size=effective_val_ratio, random_state=random_state
+    )
+
+    print(f"   训练集: X={X_train.shape}, Y={Y_train.shape}")
+    print(f"   验证集: X={X_val.shape}, Y={Y_val.shape}")
+    print(f"   测试集: X={X_test.shape}, Y={Y_test.shape}")
+
+    return X_train, Y_train, X_val, Y_val, X_test, Y_test
+
+
+def create_residual_model():
+    inputs = keras.layers.Input(shape=(3,))
+    x = keras.layers.Dense(128, activation='relu')(inputs)
+    x = keras.layers.BatchNormalization()(x)
+    residual = x
+    x = keras.layers.Dense(128, activation='relu')(x)
+    x = keras.layers.BatchNormalization()(x)
+    x = keras.layers.Dense(128, activation='relu')(x)
+    x = keras.layers.BatchNormalization()(x)
+    x = keras.layers.Add()([x, residual])
+    residual = x
+    x = keras.layers.Dense(128, activation='relu')(x)
+    x = keras.layers.BatchNormalization()(x)
+    x = keras.layers.Dense(128, activation='relu')(x)
+    x = keras.layers.BatchNormalization()(x)
+    x = keras.layers.Add()([x, residual])
+    x = keras.layers.Dense(64, activation='relu')(x)
+    outputs = keras.layers.Dense(5)(x)
+    return keras.Model(inputs=inputs, outputs=outputs)
+
+
+def create_temperature_optimized_model():
+    inputs = keras.layers.Input(shape=(3,))
+    x = keras.layers.Dense(128, activation='relu')(inputs)
+    x = keras.layers.BatchNormalization()(x)
+    branch1 = keras.layers.Dense(128, activation='relu')(x)
+    branch1 = keras.layers.Dense(64, activation='relu')(branch1)
+    output1 = keras.layers.Dense(4, name='puvm')(branch1)
+    branch2 = keras.layers.Dense(128, activation='relu')(x)
+    branch2 = keras.layers.BatchNormalization()(branch2)
+    coords = keras.layers.Lambda(lambda z: z)(inputs)
+    branch2 = keras.layers.Concatenate()([branch2, coords])
+    branch2 = keras.layers.Dense(128, activation='relu')(branch2)
+    branch2 = keras.layers.BatchNormalization()(branch2)
+    residual = branch2
+    branch2 = keras.layers.Dense(128, activation='relu')(branch2)
+    branch2 = keras.layers.BatchNormalization()(branch2)
+    branch2 = keras.layers.Dense(128, activation='relu')(branch2)
+    branch2 = keras.layers.BatchNormalization()(branch2)
+    branch2 = keras.layers.Add()([branch2, residual])
+    output2 = keras.layers.Dense(1, name='temperature')(branch2)
+    p = keras.layers.Lambda(lambda z: z[:, 0:1])(output1)
+    u = keras.layers.Lambda(lambda z: z[:, 1:2])(output1)
+    v = keras.layers.Lambda(lambda z: z[:, 2:3])(output1)
+    m = keras.layers.Lambda(lambda z: z[:, 3:4])(output1)
+    outputs = keras.layers.Concatenate()([p, u, v, output2, m])
+    return keras.Model(inputs=inputs, outputs=outputs)
+
+
+def create_physics_constrained_model():
+    inputs = keras.layers.Input(shape=(3,))
+    physics_features = PhysicsFeaturesLayer()(inputs)
+    x = keras.layers.Concatenate()([inputs, physics_features])
+    x = keras.layers.Dense(128, activation='tanh')(x)
+    x = keras.layers.Dense(128, activation='tanh')(x)
+    residual = x
+    x = keras.layers.Dense(128, activation='tanh')(x)
+    x = keras.layers.Dense(128, activation='tanh')(x)
+    x = keras.layers.Add()([x, residual])
+    x = keras.layers.Dense(64, activation='tanh')(x)
+    outputs = keras.layers.Dense(5)(x)
+    return keras.Model(inputs=inputs, outputs=outputs)
+
+
+class NSPINNTrainer:
+    def __init__(self, model, norm_params):
+        self.model = model
+        self.norm_params = norm_params
+        self.optimizer = keras.optimizers.Adam(learning_rate=3e-4, clipnorm=1.0)
+        self.data_weight = 1.0
+        self.physics_weight = 1e-5
+        self.temperature_weight = 3.0
+        self.positivity_weight = 1e-8
+        self.total_temp_weight = 1e-5
+        self.smoothness_weight = 1e-7
+        self.x_scale = tf.constant(float(max(self.norm_params['input_stds'][0], 1e-6)), dtype=tf.float32)
+        self.y_scale = tf.constant(float(max(self.norm_params['input_stds'][1], 1e-6)), dtype=tf.float32)
+
+    def denorm_outputs_tf(self, y_norm):
+        means = tf.constant(self.norm_params['output_means'], dtype=tf.float32)
+        stds = tf.constant(self.norm_params['output_stds'], dtype=tf.float32)
+        return y_norm * stds + means
+
+    def _safe_grad(self, grad, like_tensor):
+        if grad is None:
+            return tf.zeros_like(like_tensor)
+        return tf.where(tf.math.is_finite(grad), grad, tf.zeros_like(grad))
+
+    def compute_losses(self, X_batch, Y_batch):
+        X_batch = tf.cast(X_batch, tf.float32)
+        Y_batch = tf.cast(Y_batch, tf.float32)
+        with tf.GradientTape(persistent=True) as tape2:
+            tape2.watch(X_batch)
+            with tf.GradientTape(persistent=True) as tape1:
+                tape1.watch(X_batch)
+                Y_pred_norm = self.model(X_batch, training=True)
+                Y_pred_norm = tf.where(tf.math.is_finite(Y_pred_norm), Y_pred_norm, tf.zeros_like(Y_pred_norm))
+                Y_pred = self.denorm_outputs_tf(Y_pred_norm)
+                p_raw, u, v, T_raw, M_raw = tf.split(Y_pred, 5, axis=1)
+                p = tf.clip_by_value(safe_positive(p_raw), 1e-3, 5.0e4)
+                T = tf.clip_by_value(safe_positive(T_raw), 1.0, 5.0e4)
+                M = tf.clip_by_value(safe_positive(M_raw), 1e-4, 50.0)
+                u = tf.clip_by_value(u, -1.0e4, 1.0e4)
+                v = tf.clip_by_value(v, -1.0e4, 1.0e4)
+                rho = tf.clip_by_value(p / (MARS_PHYS.R * T + MARS_PHYS.eps), 1e-8, 1e3)
+                a = tf.sqrt(tf.clip_by_value(MARS_PHYS.gamma * MARS_PHYS.R * T, 1e-8, 1e12))
+                V = tf.sqrt(tf.clip_by_value(u ** 2 + v ** 2, 1e-8, 1e12))
+                T0 = tf.clip_by_value(T * (1.0 + 0.5 * (MARS_PHYS.gamma - 1.0) * M ** 2), 1.0, 1e6)
+
+            dp = self._safe_grad(tape1.gradient(p, X_batch), X_batch)
+            du = self._safe_grad(tape1.gradient(u, X_batch), X_batch)
+            dv = self._safe_grad(tape1.gradient(v, X_batch), X_batch)
+            dT = self._safe_grad(tape1.gradient(T, X_batch), X_batch)
+            drho = self._safe_grad(tape1.gradient(rho, X_batch), X_batch)
+            dT0 = self._safe_grad(tape1.gradient(T0, X_batch), X_batch)
+
+            dp_dx, dp_dy = dp[:, 0:1] / self.x_scale, dp[:, 1:2] / self.y_scale
+            du_dx, du_dy = du[:, 0:1] / self.x_scale, du[:, 1:2] / self.y_scale
+            dv_dx, dv_dy = dv[:, 0:1] / self.x_scale, dv[:, 1:2] / self.y_scale
+            dT_dx, dT_dy = dT[:, 0:1] / self.x_scale, dT[:, 1:2] / self.y_scale
+            drho_dx, drho_dy = drho[:, 0:1] / self.x_scale, drho[:, 1:2] / self.y_scale
+            dT0_dx, dT0_dy = dT0[:, 0:1] / self.x_scale, dT0[:, 1:2] / self.y_scale
+
+        d2u_dx2 = self._safe_grad(tape2.gradient(du_dx, X_batch), X_batch)[:, 0:1] / self.x_scale
+        d2u_dy2 = self._safe_grad(tape2.gradient(du_dy, X_batch), X_batch)[:, 1:2] / self.y_scale
+        d2v_dx2 = self._safe_grad(tape2.gradient(dv_dx, X_batch), X_batch)[:, 0:1] / self.x_scale
+        d2v_dy2 = self._safe_grad(tape2.gradient(dv_dy, X_batch), X_batch)[:, 1:2] / self.y_scale
+        d2T_dx2 = self._safe_grad(tape2.gradient(dT_dx, X_batch), X_batch)[:, 0:1] / self.x_scale
+        d2T_dy2 = self._safe_grad(tape2.gradient(dT_dy, X_batch), X_batch)[:, 1:2] / self.y_scale
+        del tape1; del tape2
+
+        p_t, u_t, v_t, T_t, M_t = tf.split(Y_batch, 5, axis=1)
+        p_p, u_p, v_p, T_p, M_p = tf.split(Y_pred_norm, 5, axis=1)
+        data_loss = (
+            tf.reduce_mean(tf.square(p_t - p_p)) +
+            tf.reduce_mean(tf.square(u_t - u_p)) +
+            tf.reduce_mean(tf.square(v_t - v_p)) +
+            self.temperature_weight * tf.reduce_mean(tf.square(T_t - T_p)) +
+            tf.reduce_mean(tf.square(M_t - M_p))
+        )
+
+        continuity = drho_dx * u + rho * du_dx + drho_dy * v + rho * dv_dy
+        mu_local = mu_of_T(T)
+        k_local = k_of_T(T)
+        momentum_x = rho * (u * du_dx + v * du_dy) + dp_dx - mu_local * (d2u_dx2 + d2u_dy2)
+        momentum_y = rho * (u * dv_dx + v * dv_dy) + dp_dy - mu_local * (d2v_dx2 + d2v_dy2)
+        total_temp_res = u * dT0_dx + v * dT0_dy
+        temp_smooth = k_local * (d2T_dx2 + d2T_dy2)
+        mach_from_uvt = V / (a + MARS_PHYS.eps)
+        mach_consistency = M - mach_from_uvt
+        positivity = tf.reduce_mean(tf.nn.relu(-p_raw)) + tf.reduce_mean(tf.nn.relu(-T_raw)) + tf.reduce_mean(tf.nn.relu(-M_raw))
+
+        cont_scale = tf.stop_gradient(tf.reduce_mean(tf.abs(continuity)) + 1e-6)
+        momx_scale = tf.stop_gradient(tf.reduce_mean(tf.abs(momentum_x)) + 1e-6)
+        momy_scale = tf.stop_gradient(tf.reduce_mean(tf.abs(momentum_y)) + 1e-6)
+        tt_scale = tf.stop_gradient(tf.reduce_mean(tf.abs(total_temp_res)) + 1e-6)
+        smooth_scale = tf.stop_gradient(tf.reduce_mean(tf.abs(temp_smooth)) + 1e-6)
+
+        continuity_n = continuity / cont_scale
+        momentum_x_n = momentum_x / momx_scale
+        momentum_y_n = momentum_y / momy_scale
+        total_temp_res_n = total_temp_res / tt_scale
+        temp_smooth_n = temp_smooth / smooth_scale
+        mach_consistency_n = mach_consistency / (tf.stop_gradient(tf.reduce_mean(tf.abs(mach_consistency)) + 1e-6))
+
+        physics_loss = (
+            tf.reduce_mean(tf.square(continuity_n)) +
+            tf.reduce_mean(tf.square(momentum_x_n)) +
+            tf.reduce_mean(tf.square(momentum_y_n)) +
+            0.05 * tf.reduce_mean(tf.square(mach_consistency_n))
+        )
+        total_temp_loss = tf.reduce_mean(tf.square(total_temp_res_n))
+        smoothness_loss = tf.reduce_mean(tf.square(temp_smooth_n))
+        total_loss = self.data_weight * data_loss + self.physics_weight * physics_loss + self.total_temp_weight * total_temp_loss + self.positivity_weight * positivity + self.smoothness_weight * smoothness_loss
+        total_loss = tf.where(tf.math.is_finite(total_loss), total_loss, tf.constant(1e12, dtype=tf.float32))
+        return {
+            'total_loss': total_loss,
+            'data_loss': tf.where(tf.math.is_finite(data_loss), data_loss, tf.constant(1e12, dtype=tf.float32)),
+            'physics_loss': tf.where(tf.math.is_finite(physics_loss), physics_loss, tf.constant(1e12, dtype=tf.float32)),
+            'total_temp_loss': tf.where(tf.math.is_finite(total_temp_loss), total_temp_loss, tf.constant(1e12, dtype=tf.float32)),
+            'smoothness_loss': tf.where(tf.math.is_finite(smoothness_loss), smoothness_loss, tf.constant(1e12, dtype=tf.float32))
+        }
+
+    @tf.function
+    def train_step(self, X_batch, Y_batch):
+        with tf.GradientTape() as tape:
+            losses = self.compute_losses(X_batch, Y_batch)
+        grads = tape.gradient(losses['total_loss'], self.model.trainable_variables)
+        clean_grads = []
+        for g, v in zip(grads, self.model.trainable_variables):
+            if g is None:
+                clean_grads.append(tf.zeros_like(v))
+            else:
+                clean_grads.append(tf.where(tf.math.is_finite(g), g, tf.zeros_like(g)))
+        self.optimizer.apply_gradients(zip(clean_grads, self.model.trainable_variables))
+        return losses
+
+
+def train_physics_model_custom(model, X_train, Y_train, X_val, Y_val, norm_params, epochs_stage1=30, epochs_stage2=60, epochs_stage3=60, batch_size=64):
+    print("\n🚀 训练模型 3/3（二维可压缩N-S约束）")
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=8e-4),
+        loss=custom_weighted_loss_wrapper(temperature_weight=3.0, velocity_weight=1.0),
+        metrics=['mae']
+    )
+    model.fit(
+        X_train, Y_train,
+        validation_data=(X_val, Y_val),
+        epochs=epochs_stage1,
+        batch_size=batch_size,
+        verbose=0,
+        callbacks=[keras.callbacks.EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)]
+    )
+
+    trainer = NSPINNTrainer(model, norm_params)
+    train_ds = tf.data.Dataset.from_tensor_slices((X_train, Y_train)).shuffle(4096).batch(batch_size)
+    val_ds = tf.data.Dataset.from_tensor_slices((X_val, Y_val)).batch(batch_size)
+    best_val, wait, patience = 1e30, 0, 12
+    best_weights_path = f"{output_dir}/best_physics_model.weights.h5"
+    model.save_weights(best_weights_path)
+
+    for epoch in range(epochs_stage2 + epochs_stage3):
+        if epoch == 20:
+            trainer.physics_weight = 2e-5; trainer.total_temp_weight = 2e-5
+        if epoch == 50:
+            trainer.physics_weight = 5e-5; trainer.total_temp_weight = 5e-5
+        if epoch == 80:
+            trainer.optimizer.learning_rate.assign(1e-4); trainer.physics_weight = 1e-4; trainer.total_temp_weight = 1e-4; trainer.smoothness_weight = 5e-7
+
+        train_losses = []
+        bad_epoch = False
+        for xb, yb in train_ds:
+            out = trainer.train_step(xb, yb)
+            loss_value = float(out['total_loss'])
+            if not np.isfinite(loss_value):
+                bad_epoch = True
+                break
+            train_losses.append(loss_value)
+
+        val_losses = []
+        for xb, yb in val_ds:
+            out = trainer.compute_losses(xb, yb)
+            loss_value = float(out['total_loss'])
+            if not np.isfinite(loss_value):
+                bad_epoch = True
+                break
+            val_losses.append(loss_value)
+
+        if bad_epoch or len(train_losses) == 0 or len(val_losses) == 0:
+            print(f"⚠️ 物理约束训练在 epoch {epoch + 1} 出现非有限值，回退到上一组最佳权重")
+            break
+
+        train_mean, val_mean = np.mean(train_losses), np.mean(val_losses)
+        if (epoch + 1) % 10 == 0:
+            print(f"epoch {epoch + 1:03d} | train={train_mean:.6f} | val={val_mean:.6f} | phys_w={trainer.physics_weight:.1e}")
+
+        if val_mean < best_val and np.isfinite(val_mean):
+            best_val = val_mean
+            wait = 0
+            model.save_weights(best_weights_path)
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    if os.path.exists(best_weights_path):
+        model.load_weights(best_weights_path)
+    return model
+
+
+def train_with_progressive_physics(models, X_train, Y_train, X_val, Y_val, norm_params, epochs=200):
+    histories = []
+    print("\n🚀 训练模型 1/3")
+    models[0].compile(optimizer=keras.optimizers.Adam(learning_rate=0.001), loss='mse', metrics=['mae'])
+    h1 = models[0].fit(X_train, Y_train, validation_data=(X_val, Y_val), epochs=120, batch_size=32, verbose=0, callbacks=[keras.callbacks.EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True)])
+    histories.append(h1.history)
+    print("\n🚀 训练模型 2/3")
+    models[1].compile(optimizer=keras.optimizers.Adam(learning_rate=0.001), loss=custom_weighted_loss_wrapper(temperature_weight=3.0, velocity_weight=1.0), metrics=['mae'])
+    h2 = models[1].fit(X_train, Y_train, validation_data=(X_val, Y_val), epochs=150, batch_size=32, verbose=0, callbacks=[keras.callbacks.EarlyStopping(monitor='val_loss', patience=20, restore_best_weights=True), keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=8, verbose=0)])
+    histories.append(h2.history)
+    models[2] = train_physics_model_custom(models[2], X_train, Y_train, X_val, Y_val, norm_params, epochs_stage1=30, epochs_stage2=60, epochs_stage3=60, batch_size=64)
+    histories.append({'custom_training': True})
+    return histories
+
+
+AUTO_ENSEMBLE_WEIGHTS = [0.3, 0.4, 0.3]
+
+
+def weighted_ensemble_predict(models, X, weights=None):
+    if weights is None:
+        weights = AUTO_ENSEMBLE_WEIGHTS
+
+    predictions = []
+    for i, model in enumerate(models):
+        pred = model.predict(X, verbose=0, batch_size=256)
+        predictions.append(pred * weights[i])
+
+    return np.sum(predictions, axis=0) / max(sum(weights), 1e-12)
+
+
+def optimize_ensemble_weights(models, X_val, Y_val, variable_names=['压力', 'u速度', 'v速度', '温度', '马赫数']):
+    print("\n🔍 在验证集上搜索最优集成权重...")
+    preds = [model.predict(X_val, verbose=0, batch_size=256) for model in models]
+    best_weights = AUTO_ENSEMBLE_WEIGHTS[:]
+    best_score = -np.inf
+
+    candidate_values = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    for w1 in candidate_values:
+        for w2 in candidate_values:
+            for w3 in candidate_values:
+                weights = np.array([w1, w2, w3], dtype=np.float64)
+                ensemble_pred = (weights[0] * preds[0] + weights[1] * preds[1] + weights[2] * preds[2]) / np.sum(weights)
+                r2_list = []
+                for i in range(Y_val.shape[1]):
+                    try:
+                        r2_list.append(r2_score(Y_val[:, i], ensemble_pred[:, i]))
+                    except Exception:
+                        r2_list.append(-1e6)
+                score = float(np.mean(r2_list))
+                temp_bonus = float(r2_list[3]) if len(r2_list) > 3 else score
+                composite_score = score + 0.08 * temp_bonus
+                if composite_score > best_score:
+                    best_score = composite_score
+                    best_weights = weights.tolist()
+
+    final_pred = (best_weights[0] * preds[0] + best_weights[1] * preds[1] + best_weights[2] * preds[2]) / max(sum(best_weights), 1e-12)
+    final_r2 = [r2_score(Y_val[:, i], final_pred[:, i]) for i in range(Y_val.shape[1])]
+    print(f"✅ 验证集最优集成权重: {best_weights}")
+    print(f"   验证集平均R²: {np.mean(final_r2):.6f}")
+    for name, r2 in zip(variable_names, final_r2):
+        print(f"   {name}: R² = {r2:.6f}")
+    return best_weights
+
+
+def evaluate_model(Y_true, Y_pred, variable_names=['压力', 'u速度', 'v速度', '温度', '马赫数']):
+    metrics = {}
+
+    Y_true = np.asarray(Y_true, dtype=np.float64)
+    Y_pred = np.asarray(Y_pred, dtype=np.float64)
+    if not np.all(np.isfinite(Y_pred)):
+        print("⚠️ 检测到预测结果中存在 NaN/Inf，已自动替换为有限值后继续评估")
+        Y_pred = np.nan_to_num(Y_pred, nan=0.0, posinf=1e12, neginf=-1e12)
+
+    for i, name in enumerate(variable_names):
+        y_true = Y_true[:, i]
+        y_pred = Y_pred[:, i]
+
+        mae = mean_absolute_error(y_true, y_pred)
+        mse = mean_squared_error(y_true, y_pred)
+        rmse = np.sqrt(mse)
+        r2 = r2_score(y_true, y_pred)
+        data_range = y_true.max() - y_true.min()
+        rel_error = (mae / (data_range + 1e-10)) * 100
+        mape = np.mean(np.abs((y_true - y_pred) / (np.abs(y_true) + 1e-10))) * 100
+        smape = 100 / len(y_true) * np.sum(2 * np.abs(y_pred - y_true) / (np.abs(y_true) + np.abs(y_pred) + 1e-10))
+        errors = y_true - y_pred
+        max_error = np.max(np.abs(errors))
+        std_error = np.std(errors)
+
+        metrics[name] = {
+            'MAE': mae,
+            'MSE': mse,
+            'RMSE': rmse,
+            'R2': r2,
+            'Relative_Error_%': rel_error,
+            'MAPE_%': mape,
+            'sMAPE_%': smape,
+            'Max_Abs_Error': max_error,
+            'Error_Std': std_error
+        }
+
+        print(f"📊 {name}:")
+        print(f"   R² = {r2:.6f}")
+        print(f"   MAE = {mae:.4f}, RMSE = {rmse:.4f}")
+        print(f"   相对误差 = {rel_error:.2f}%, MAPE = {mape:.2f}%")
+        print(f"   sMAPE = {smape:.2f}%, 最大绝对误差 = {max_error:.4f}")
+
+    return metrics
+
+
+def denormalize(data, means, stds):
+    if isinstance(means, (int, float)):
+        return data * stds + means
+    else:
+        data_denorm = data.copy()
+        for i in range(data.shape[1]):
+            data_denorm[:, i] = data[:, i] * stds[i] + means[i]
+        return data_denorm
+
+
+def plot_2d_contour_fixed(X, Y_true, Y_pred, norm_params, title_prefix=""):
+    print(f"\n📊 正在绘制修复版二维等高线图...")
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+    Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+
+    print(f"   数据范围检查:")
+    print(f"     x范围: [{x_denorm.min():.2f}, {x_denorm.max():.2f}]")
+    print(f"     y范围: [{y_denorm.min():.2f}, {y_denorm.max():.2f}]")
+
+    y_mask = (y_denorm >= 0) & (y_denorm <= 10000)
+    if y_mask.sum() > 0:
+        print(f"   在0-7000范围内的数据点: {y_mask.sum()}/{len(y_denorm)}")
+        x_plot = x_denorm[y_mask]
+        y_plot = y_denorm[y_mask]
+        Y_true_plot = Y_true_denorm[y_mask]
+        Y_pred_plot = Y_pred_denorm[y_mask]
+    else:
+        print(f"   ⚠️ 没有数据点在0-7000范围内，使用所有数据点")
+        x_plot = x_denorm
+        y_plot = y_denorm
+        Y_true_plot = Y_true_denorm
+        Y_pred_plot = Y_pred_denorm
+
+    variable_names = ['压力 (Pa)', '马赫数', '温度 (K)']
+    fig, axes = plt.subplots(3, 3, figsize=(18, 15))
+    fig.suptitle(f'{title_prefix}二维流场预测结果 (带圆角飞行器-改细版)', fontsize=16, y=1.02)
+
+    for i, var_name in enumerate(variable_names):
+        print(f"   处理变量: {var_name}")
+        ax1 = axes[i, 0]
+        data_true = Y_true_plot[:, i]
+        data_pred = Y_pred_plot[:, i]
+        vmin = min(data_true.min(), data_pred.min())
+        vmax = max(data_true.max(), data_pred.max())
+
+        if vmax - vmin < 1e-10:
+            vmin = vmin - 0.1 * abs(vmin) if vmin != 0 else -0.1
+            vmax = vmax + 0.1 * abs(vmax) if vmax != 0 else 0.1
+
+        sc1 = ax1.scatter(x_plot, y_plot, c=data_true,
+                          cmap='jet', s=30, alpha=0.9, vmin=vmin, vmax=vmax,
+                          edgecolors='k', linewidths=0.2)
+        plt.colorbar(sc1, ax=ax1, label=var_name)
+        ax1.set_title(f'{var_name} - 真实值')
+        ax1.set_xlabel('x (mm)')
+        ax1.set_ylabel('y (mm)')
+        ax1.grid(True, alpha=0.3)
+        ax1.set_ylim(0, 10000)
+
+        ax1.text(0.02, 0.98, f'点数: {len(x_plot)}\n范围: [{vmin:.1f}, {vmax:.1f}]',
+                 transform=ax1.transAxes, fontsize=8,
+                 verticalalignment='top',
+                 bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+        ax2 = axes[i, 1]
+        sc2 = ax2.scatter(x_plot, y_plot, c=data_pred,
+                          cmap='jet', s=30, alpha=0.9, vmin=vmin, vmax=vmax,
+                          edgecolors='k', linewidths=0.2)
+        plt.colorbar(sc2, ax=ax2, label=var_name)
+        ax2.set_title(f'{var_name} - 预测值')
+        ax2.set_xlabel('x (mm)')
+        ax2.set_ylabel('y (mm)')
+        ax2.grid(True, alpha=0.3)
+        ax2.set_ylim(0, 10000)
+
+        ax3 = axes[i, 2]
+        residuals = data_true - data_pred
+        res_min = residuals.min()
+        res_max = residuals.max()
+        res_abs_max = max(abs(res_min), abs(res_max))
+
+        sc3 = ax3.scatter(x_plot, y_plot, c=residuals,
+                          cmap='RdBu_r', s=30, alpha=0.9,
+                          vmin=-res_abs_max, vmax=res_abs_max,
+                          edgecolors='k', linewidths=0.2)
+        plt.colorbar(sc3, ax=ax3, label=f'{var_name}残差')
+        ax3.set_title(f'{var_name} - 残差')
+        ax3.set_xlabel('x (mm)')
+        ax3.set_ylabel('y (mm)')
+        ax3.grid(True, alpha=0.3)
+        ax3.set_ylim(0, 7000)
+
+        mae = np.mean(np.abs(residuals))
+        ax3.text(0.02, 0.98, f'MAE: {mae:.2f}\n范围: [{res_min:.2f}, {res_max:.2f}]',
+                 transform=ax3.transAxes, fontsize=8,
+                 verticalalignment='top',
+                 bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+    plt.tight_layout()
+    print(f"✅ 修复版二维等高线图绘制完成")
+
+    # 保存图像
+    save_path = f'{output_dir}/2d_contour_plot.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 二维等高线图已保存: {save_path}")
+
+    return fig
+
+
+def plot_contour_plots_fixed(X, Y_true, Y_pred, norm_params, title_prefix=""):
+    print(f"\n📊 正在绘制修复版等高线图对比...")
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+    Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+
+    y_mask = (y_denorm >= 0) & (y_denorm <= 7000)
+    if y_mask.sum() > 0:
+        print(f"   在0-7000范围内的数据点: {y_mask.sum()}/{len(y_denorm)}")
+        x_plot = x_denorm[y_mask]
+        y_plot = y_denorm[y_mask]
+        Y_true_plot = Y_true_denorm[y_mask]
+        Y_pred_plot = Y_pred_denorm[y_mask]
+    else:
+        print(f"   ⚠️ 没有数据点在0-7000范围内，使用所有数据点")
+        x_plot = x_denorm
+        y_plot = y_denorm
+        Y_true_plot = Y_true_denorm
+        Y_pred_plot = Y_pred_denorm
+
+    variable_names = ['压力 (Pa)', '马赫数', '温度 (K)']
+    short_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+
+    x_min, x_max = x_plot.min(), x_plot.max()
+    if x_max - x_min < 1e-10:
+        x_min = x_min - 0.1 * abs(x_min) if x_min != 0 else -10
+        x_max = x_max + 0.1 * abs(x_max) if x_max != 0 else 10
+
+    xi = np.linspace(x_min, x_max, 100)
+    yi = np.linspace(0, 10000, 100)
+    xi_grid, yi_grid = np.meshgrid(xi, yi)
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle(f'{title_prefix}等高线图对比 (y轴: 0-7000)', fontsize=16, y=1.02)
+
+    for i, var_name in enumerate(variable_names):
+        print(f"   处理变量: {var_name}")
+        ax_true = axes[0, i]
+
+        if len(x_plot) > 10:
+            method = 'linear'
+        else:
+            method = 'nearest'
+            print(f"   ⚠️ 数据点较少({len(x_plot)}个)，使用最近邻插值")
+
+        try:
+            zi_true = griddata((x_plot, y_plot), Y_true_plot[:, i], (xi_grid, yi_grid), method=method)
+            if np.isnan(zi_true).all():
+                print(f"   ⚠️ {var_name}真实值插值结果全为NaN，尝试使用最近邻插值")
+                zi_true = griddata((x_plot, y_plot), Y_true_plot[:, i], (xi_grid, yi_grid), method='nearest')
+
+            contour_true = ax_true.contourf(xi_grid, yi_grid, zi_true, levels=20, cmap='jet')
+            ax_true.contour(xi_grid, yi_grid, zi_true, levels=10, colors='k', linewidths=0.5, alpha=0.5)
+
+        except Exception as e:
+            print(f"   ❌ {var_name}真实值插值失败: {e}")
+            ax_true.scatter(x_plot, y_plot, c=Y_true_plot[:, i], cmap='jet', s=10, alpha=0.8)
+            ax_true.set_title(f'{short_names[i]} - 真实值 (原始数据点)')
+        else:
+            ax_true.set_title(f'{short_names[i]} - 真实值')
+
+        ax_true.set_xlabel('x (mm)')
+        ax_true.set_ylabel('y (mm)')
+        ax_true.grid(True, alpha=0.3)
+        ax_true.set_ylim(0, 10000)
+        if 'contour_true' in locals():
+            plt.colorbar(contour_true, ax=ax_true, label=var_name)
+
+        ax_pred = axes[1, i]
+        try:
+            zi_pred = griddata((x_plot, y_plot), Y_pred_plot[:, i], (xi_grid, yi_grid), method=method)
+            if np.isnan(zi_pred).all():
+                print(f"   ⚠️ {var_name}预测值插值结果全为NaN，尝试使用最近邻插值")
+                zi_pred = griddata((x_plot, y_plot), Y_pred_plot[:, i], (xi_grid, yi_grid), method='nearest')
+
+            contour_pred = ax_pred.contourf(xi_grid, yi_grid, zi_pred, levels=20, cmap='jet')
+            ax_pred.contour(xi_grid, yi_grid, zi_pred, levels=10, colors='k', linewidths=0.5, alpha=0.5)
+
+        except Exception as e:
+            print(f"   ❌ {var_name}预测值插值失败: {e}")
+            ax_pred.scatter(x_plot, y_plot, c=Y_pred_plot[:, i], cmap='jet', s=10, alpha=0.8)
+            ax_pred.set_title(f'{short_names[i]} - 预测值 (原始数据点)')
+        else:
+            ax_pred.set_title(f'{short_names[i]} - 预测值')
+
+        ax_pred.set_xlabel('x (mm)')
+        ax_pred.set_ylabel('y (mm)')
+        ax_pred.grid(True, alpha=0.3)
+        ax_pred.set_ylim(0, 10000)
+        if 'contour_pred' in locals():
+            plt.colorbar(contour_pred, ax=ax_pred, label=var_name)
+
+    plt.tight_layout()
+    print(f"✅ 修复版等高线图对比绘制完成")
+
+    # 保存图像
+    save_path = f'{output_dir}/contour_comparison.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 等高线对比图已保存: {save_path}")
+
+    return fig
+
+
+def plot_model_performance_bar(models, X_test, Y_test, norm_params):
+    Y_test_denorm = denormalize(Y_test, norm_params['output_means'], norm_params['output_stds'])
+    model_names = ['残差模型', '温度优化模型', '物理约束模型', '集成模型']
+    variable_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+
+    predictions = []
+    for model in models:
+        Y_pred = model.predict(X_test, verbose=0)
+        Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+        predictions.append(Y_pred_denorm)
+
+    Y_ensemble_pred = weighted_ensemble_predict(models, X_test)
+    Y_ensemble_denorm = denormalize(Y_ensemble_pred, norm_params['output_means'], norm_params['output_stds'])
+    predictions.append(Y_ensemble_denorm)
+
+    r2_scores = []
+    for pred in predictions:
+        model_r2 = []
+        for i in range(Y_test_denorm.shape[1]):
+            r2 = r2_score(Y_test_denorm[:, i], pred[:, i])
+            model_r2.append(r2)
+        r2_scores.append(model_r2)
+
+    fig, ax = plt.subplots(figsize=(14, 8))
+    x = np.arange(len(variable_names))
+    width = 0.2
+    colors = ['#4285F4', '#EA4335', '#FBBC05', '#34A853']
+
+    for i, (model_name, scores, color) in enumerate(zip(model_names, r2_scores, colors)):
+        positions = x + i * width - (len(model_names) - 1) * width / 2
+        bars = ax.bar(positions, scores, width, label=model_name, color=color, alpha=0.8)
+
+        for bar, score in zip(bars, scores):
+            height = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width() / 2., height + 0.01,
+                    f'{score:.3f}', ha='center', va='bottom', fontsize=9, fontweight='bold')
+
+    ax.set_xlabel('物理量', fontsize=12, fontweight='bold')
+    ax.set_ylabel('R²分数', fontsize=12, fontweight='bold')
+    ax.set_title('模型性能对比 - R²分数 (改细版飞行器)', fontsize=16, fontweight='bold', pad=20)
+    ax.set_xticks(x)
+    ax.set_xticklabels(variable_names, fontsize=12, fontweight='bold')
+    ax.set_ylim([0, 1.1])
+    ax.legend(loc='upper left', fontsize=11)
+    ax.grid(True, alpha=0.3, axis='y')
+
+    avg_r2 = [np.mean(scores) for scores in r2_scores]
+    for i, (model_name, avg) in enumerate(zip(model_names, avg_r2)):
+        ax.text(0.02, 0.95 - i * 0.05, f'{model_name}平均R²: {avg:.4f}',
+                transform=ax.transAxes, fontsize=10,
+                bbox=dict(boxstyle="round,pad=0.3", facecolor=colors[i], alpha=0.3))
+
+    plt.tight_layout()
+
+    # 保存图像
+    save_path = f'{output_dir}/model_performance_bar.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 模型性能柱状图已保存: {save_path}")
+
+    return fig
+
+
+def plot_temperature_comparison_fixed(models, X_test, Y_test, norm_params):
+    print(f"\n📊 正在绘制修复版温度预测对比图...")
+    x_denorm = X_test[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X_test[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_test_denorm = denormalize(Y_test, norm_params['output_means'], norm_params['output_stds'])
+
+    y_mask = (y_denorm >= 0) & (y_denorm <= 7000)
+    if y_mask.sum() > 0:
+        print(f"   在0-7000范围内的数据点: {y_mask.sum()}/{len(y_denorm)}")
+        x_plot = x_denorm[y_mask]
+        y_plot = y_denorm[y_mask]
+        Y_test_plot = Y_test_denorm[y_mask]
+    else:
+        print(f"   ⚠️ 没有数据点在0-7000范围内，使用所有数据点")
+        x_plot = x_denorm
+        y_plot = y_denorm
+        Y_test_plot = Y_test_denorm
+
+    model_names = ['残差模型', '温度优化模型', '物理约束模型']
+    temperature_predictions = []
+
+    for model in models:
+        Y_pred = model.predict(X_test, verbose=0)
+        Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+
+        if y_mask.sum() > 0:
+            temp_pred = Y_pred_denorm[y_mask, 2]
+        else:
+            temp_pred = Y_pred_denorm[:, 3]
+
+        temperature_predictions.append(temp_pred)
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle('温度预测对比分析 (y轴: 0-7000)', fontsize=16, y=1.02)
+
+    all_temp_data = [Y_test_plot[:, 3]] + temperature_predictions
+    vmin = min([data.min() for data in all_temp_data if len(data) > 0])
+    vmax = max([data.max() for data in all_temp_data if len(data) > 0])
+
+    if vmax - vmin < 1e-10:
+        vmin = vmin - 0.1 * abs(vmin) if vmin != 0 else -10
+        vmax = vmax + 0.1 * abs(vmax) if vmax != 0 else 10
+
+    for i, (name, temp_pred) in enumerate(zip(model_names, temperature_predictions)):
+        ax = axes[0, i]
+        if len(x_plot) > 0 and len(temp_pred) > 0:
+            sc = ax.scatter(x_plot, y_plot, c=temp_pred,
+                            cmap='coolwarm', s=30, alpha=0.9, vmin=vmin, vmax=vmax,
+                            edgecolors='k', linewidths=0.2)
+            plt.colorbar(sc, ax=ax, label='温度 (K)')
+            ax.set_title(f'{name} - 温度预测')
+        else:
+            ax.text(0.5, 0.5, '无数据', transform=ax.transAxes, ha='center', va='center')
+            ax.set_title(f'{name} - 温度预测 (无数据)')
+
+        ax.set_xlabel('x (mm)')
+        ax.set_ylabel('y (mm)')
+        ax.grid(True, alpha=0.3)
+        ax.set_ylim(0, 10000)
+
+    errors = []
+    for temp_pred in temperature_predictions:
+        if len(temp_pred) > 0 and len(Y_test_plot[:, 3]) > 0:
+            error = np.abs(temp_pred - Y_test_plot[:, 3])
+        else:
+            error = np.array([])
+        errors.append(error)
+
+    for i, (name, error) in enumerate(zip(model_names, errors)):
+        ax = axes[1, i]
+        if len(x_plot) > 0 and len(error) > 0:
+            sc = ax.scatter(x_plot, y_plot, c=error,
+                            cmap='Reds', s=30, alpha=0.9,
+                            edgecolors='k', linewidths=0.2)
+            plt.colorbar(sc, ax=ax, label='绝对误差 (K)')
+            mae = error.mean() if len(error) > 0 else 0
+            ax.set_title(f'{name} - 温度误差 (MAE={mae:.2f}K)')
+        else:
+            ax.text(0.5, 0.5, '无数据', transform=ax.transAxes, ha='center', va='center')
+            ax.set_title(f'{name} - 温度误差 (无数据)')
+
+        ax.set_xlabel('x (mm)')
+        ax.set_ylabel('y (mm)')
+        ax.grid(True, alpha=0.3)
+        ax.set_ylim(0, 10000)
+
+    plt.tight_layout()
+    print(f"✅ 修复版温度预测对比图绘制完成")
+
+    # 保存图像
+    save_path = f'{output_dir}/temperature_comparison.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 温度预测对比图已保存: {save_path}")
+
+    return fig
+
+
+def plot_training_history_comparison(histories):
+    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+    model_names = ['残差模型', '温度优化模型', '物理约束模型']
+    colors = ['blue', 'red', 'green']
+
+    metric_pairs = [
+        ('loss', '训练损失对比', axes[0, 0]),
+        ('val_loss', '验证损失对比', axes[0, 1]),
+        ('mae', '训练MAE对比', axes[1, 0]),
+        ('val_mae', '验证MAE对比', axes[1, 1]),
+    ]
+
+    for key, title, ax in metric_pairs:
+        plotted = False
+        for history, color, name in zip(histories, colors, model_names):
+            if isinstance(history, dict) and key in history and history[key] is not None and len(history[key]) > 0:
+                ax.plot(history[key], color=color, alpha=0.7, label=name, linewidth=1.5)
+                plotted = True
+        ax.set_title(title)
+        ax.set_xlabel('训练轮次')
+        ax.set_ylabel(key)
+        if plotted:
+            ax.legend()
+            ax.grid(True, alpha=0.3)
+            if 'loss' in key:
+                ax.set_yscale('log')
+        else:
+            ax.text(0.5, 0.5, f'无可用{key}历史', transform=ax.transAxes, ha='center', va='center')
+            ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    save_path = f'{output_dir}/training_history_comparison.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 训练历史对比图已保存: {save_path}")
+    return fig
+
+
+def get_representative_height_from_X(X, norm_params):
+    """从输入样本中选一个代表性高度，用于固定高度规则网格绘图。"""
+    if X.shape[1] < 3:
+        return None, None
+    h_denorm = X[:, 2] * norm_params['input_stds'][2] + norm_params['input_means'][2]
+    h_rounded = np.round(h_denorm, 0)
+    uniq, counts = np.unique(h_rounded, return_counts=True)
+    idx = int(np.argmax(counts))
+    h_value = float(uniq[idx])
+    h_norm = (h_value - norm_params['input_means'][2]) / norm_params['input_stds'][2]
+    return h_value, h_norm
+
+
+def build_grid_points_norm_with_height(X_grid, Y_grid, norm_params, height_norm=None):
+    grid_points = np.column_stack([X_grid.ravel(), Y_grid.ravel()])
+    x_norm = (grid_points[:, 0] - norm_params['input_means'][0]) / norm_params['input_stds'][0]
+    y_norm = (grid_points[:, 1] - norm_params['input_means'][1]) / norm_params['input_stds'][1]
+    if height_norm is None:
+        height_norm = 0.0
+    h_col = np.full((len(grid_points), 1), float(height_norm), dtype=np.float32)
+    return np.column_stack([x_norm, y_norm, h_col]).astype(np.float32)
+
+
+def create_vehicle_mask_only(X_grid, Y_grid):
+    print("🚀 创建带圆角飞行器掩码（改细版，只将飞行器内部设为0）...")
+    from matplotlib.path import Path
+    vehicle_polygon = np.array(FLIGHT_VEHICLE_BOUNDARY)
+    vehicle_path = Path(vehicle_polygon)
+    points = np.vstack([X_grid.ravel(), Y_grid.ravel()]).T
+    vehicle_mask_flat = vehicle_path.contains_points(points)
+    vehicle_mask = vehicle_mask_flat.reshape(X_grid.shape)
+
+    print(
+        f"   飞行器区域点数: {vehicle_mask.sum()}/{vehicle_mask.size} ({vehicle_mask.sum() / vehicle_mask.size * 100:.1f}%)")
+
+    x_coords = X_grid[vehicle_mask]
+    y_coords = Y_grid[vehicle_mask]
+    if len(x_coords) > 0:
+        print(f"   飞行器实际范围:")
+        print(f"     x: [{x_coords.min():.2f}, {x_coords.max():.2f}]")
+        print(f"     y: [{y_coords.min():.2f}, {y_coords.max():.2f}]")
+
+    return vehicle_mask
+
+
+def plot_vehicle_mask_visualization(X_grid, Y_grid, vehicle_mask, x_denorm, y_denorm):
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    x_min, x_max = X_grid.min(), X_grid.max()
+    y_min, y_max = Y_grid.min(), Y_grid.max()
+
+    ax1 = axes[0]
+    im1 = ax1.imshow(vehicle_mask.astype(float), extent=[x_min, x_max, y_min, y_max],
+                     origin='lower', cmap='Reds', alpha=0.7)
+
+    vehicle_boundary = np.array(FLIGHT_VEHICLE_BOUNDARY)
+    ax1.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'k-', linewidth=2)
+    rounded_points = vehicle_boundary[-16:-1]
+    ax1.plot(rounded_points[:, 0], rounded_points[:, 1], 'g-', linewidth=3, label='左上角圆角')
+
+    ax1.scatter(x_denorm, y_denorm, s=1, c='blue', alpha=0.3, label='原始数据点')
+    ax1.set_title('带圆角飞行器掩码（改细版，红色区域将被设为0）')
+    ax1.set_xlabel('x (mm)')
+    ax1.set_ylabel('y (mm)')
+    ax1.legend()
+    ax1.grid(False)
+    ax1.set_ylim(0, 7000)
+
+    ax2 = axes[1]
+    ax2.scatter(x_denorm, y_denorm, s=1, c='gray', alpha=0.3, label='所有数据点')
+
+    from matplotlib.path import Path
+    vehicle_path = Path(vehicle_boundary)
+    points = np.column_stack([x_denorm, y_denorm])
+    inside_points = vehicle_path.contains_points(points)
+
+    if inside_points.any():
+        ax2.scatter(x_denorm[inside_points], y_denorm[inside_points],
+                    s=5, c='red', alpha=0.7, label='飞行器内部数据点')
+
+    ax2.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'r-',
+             linewidth=3, label='飞行器边界')
+    ax2.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'r',
+             alpha=0.2, label='飞行器区域')
+
+    ax2.plot(rounded_points[:, 0], rounded_points[:, 1], 'g-',
+             linewidth=4, label='左上角圆角')
+
+    center_x, center_y = 500, 1258.6
+    radius = 66
+    ax2.scatter([center_x], [center_y], c='blue', s=100, marker='x', label='圆心')
+    ax2.plot([center_x, center_x + radius], [center_y, center_y], 'b--', alpha=0.5, label='半径')
+    ax2.plot([center_x, center_x], [center_y, center_y + radius], 'b--', alpha=0.5)
+
+    ax2.set_xlim([400, 600])
+    ax2.set_ylim([1200, 1350])
+
+    ax2.set_title('左上角圆角放大视图')
+    ax2.set_xlabel('x (mm)')
+    ax2.set_ylabel('y (mm)')
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    # 保存图像
+    save_path = f'{output_dir}/vehicle_mask_visualization.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 飞行器掩码可视化图已保存: {save_path}")
+
+    return fig
+
+
+def generate_cloud_chart_with_vehicle_only(models, X, Y_true, norm_params,
+                                           grid_resolution=256, title_prefix="测试集"):
+    print(f"\n🌤️  生成云图（带圆角飞行器内部设为0，网格分辨率: {grid_resolution}x{grid_resolution}，y轴: 0-7000）...")
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+
+    x_min, x_max = 0, 10000
+    y_min, y_max = 0, 10000
+
+    x_grid = np.linspace(x_min, x_max, grid_resolution)
+    y_grid = np.linspace(y_min, y_max, grid_resolution)
+    X_grid, Y_grid = np.meshgrid(x_grid, y_grid)
+    # ===== 新增：用真实数据凸包限制绘图区域（让预测云图形状=真实值形状）=====
+    from scipy.spatial import ConvexHull, Delaunay
+
+    points_xy = np.column_stack([x_denorm, y_denorm])
+    hull = ConvexHull(points_xy)
+    hull_pts = points_xy[hull.vertices]
+    tri = Delaunay(hull_pts)
+
+    grid_points = np.column_stack([X_grid.ravel(), Y_grid.ravel()])
+    inside = tri.find_simplex(grid_points) >= 0
+    outside_mask = (~inside).reshape(X_grid.shape)  # 凸包外为 True
+
+    h_value, h_norm = get_representative_height_from_X(X, norm_params)
+    print(f"   规则网格绘图采用固定高度: {h_value:.0f} m" if h_value is not None else "   规则网格绘图未提供高度，默认使用0标准化高度")
+    grid_points_norm = build_grid_points_norm_with_height(X_grid, Y_grid, norm_params, h_norm)
+
+    print(f"   在{len(grid_points_norm)}个网格点上进行预测...")
+    Y_grid_pred_norm = weighted_ensemble_predict(models, grid_points_norm)
+    Y_grid_pred_denorm = denormalize(Y_grid_pred_norm, norm_params['output_means'], norm_params['output_stds'])
+
+    pressure_grid = Y_grid_pred_denorm[:, 0].reshape(X_grid.shape)
+    mach_grid = Y_grid_pred_denorm[:, 1].reshape(X_grid.shape)
+    temp_grid = Y_grid_pred_denorm[:, 3].reshape(X_grid.shape)
+
+    print("   🚀 创建带圆角飞行器掩码（改细版）...")
+    vehicle_mask = create_vehicle_mask_only(X_grid, Y_grid)
+
+    pressure_masked = pressure_grid.copy()
+    mach_masked = mach_grid.copy()
+    temp_masked = temp_grid.copy()
+
+    # ===== 修改：预测值同时掩掉飞行器内部 + 凸包外区域 =====
+    total_mask = vehicle_mask | outside_mask
+    pressure_masked[total_mask] = np.nan
+    mach_masked[total_mask] = np.nan
+    temp_masked[total_mask] = np.nan
+
+    variable_names = ['压力 (Pa)', '马赫数', '温度 (K)']
+    short_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+    data_grids = [pressure_masked, mach_masked, temp_masked]
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    import matplotlib as mpl
+    cmap = mpl.cm.get_cmap('jet').copy()
+    cmap.set_bad('white')  # NaN 显示为白色（Tecplot 风格）
+
+    fig.suptitle(f'{title_prefix} - 流场云图（带圆角飞行器内部设为0，改细版，y轴: 0-7000）', fontsize=16, y=1.02)
+
+    for i, (var_name, short_name, data_grid) in enumerate(zip(variable_names, short_names, data_grids)):
+        ax1 = axes[0, i]
+        ranges = {
+            "压力": (0, 17000, 18),
+            "马赫数": (0, 22, 12),
+            "温度": (500, 7500, 15),
+        }
+
+        vmin, vmax, nlev = ranges[short_name]
+        levels = np.linspace(vmin, vmax, nlev)
+
+        contour1 = ax1.contourf(
+            X_grid, Y_grid, data_grid,
+            levels=levels,
+            cmap=cmap,
+            extend='both'
+        )
+
+        vehicle_boundary = np.array(FLIGHT_VEHICLE_BOUNDARY)
+        ax1.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1, label='飞行器边界')
+        rounded_points = vehicle_boundary[-16:-1]
+        ax1.plot(rounded_points[:, 0], rounded_points[:, 1], 'w-', linewidth=1, label='左上角圆角')
+        ax1.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.8, label='飞行器内部（设为0）')
+
+        ax1.set_title(f'{short_name} - 预测云图')
+        ax1.set_xlabel('x (mm)')
+        ax1.set_ylabel('y (mm)')
+        ax1.grid(False)
+        ax1.set_ylim(0, 7000)
+        plt.colorbar(contour1, ax=ax1, label=var_name)
+
+
+
+        ax2 = axes[1, i]
+        im = ax2.imshow(
+            data_grid,
+            origin='lower',
+            extent=[x_min, x_max, y_min, y_max],
+            cmap=cmap,
+            vmin=vmin, vmax=vmax,
+            interpolation='bilinear',
+            aspect='auto'
+        )
+        ax2.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1, label='飞行器边界')
+        ax2.plot(rounded_points[:, 0], rounded_points[:, 1], 'w-', linewidth=1, label='左上角圆角')
+        ax2.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.8, label='飞行器内部（设为0）')
+
+        ax2.set_title(f'{short_name} - 预测热力图（无数据点）')
+        ax2.set_xlabel('x (mm)')
+        ax2.set_ylabel('y (mm)')
+        ax2.grid(False)
+        ax2.set_ylim(0, 7000)
+        plt.colorbar(im, ax=ax2, label=var_name)
+
+        if i == 0:
+            ax2.legend(loc='upper right', fontsize=8)
+
+    plt.tight_layout()
+
+    np.savez(f'{output_dir}/cloud_chart_rounded_vehicle_modified.npz',
+             X_grid=X_grid, Y_grid=Y_grid,
+             pressure_grid=pressure_grid,
+             mach_grid=mach_grid,
+             temp_grid=temp_grid,
+             vehicle_mask=vehicle_mask,
+             x_original=x_denorm,
+             y_original=y_denorm)
+
+    print(f"✅ 云图生成完成，网格数据已保存")
+
+    # 保存图像
+    save_path = f'{output_dir}/cloud_chart_with_vehicle.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 云图已保存: {save_path}")
+
+    mask_fig = plot_vehicle_mask_visualization(X_grid, Y_grid, vehicle_mask, x_denorm, y_denorm)
+    mask_fig.savefig(f'{output_dir}/rounded_vehicle_mask_visualization_modified.png', dpi=300, bbox_inches='tight')
+    plt.close(mask_fig)
+
+    return fig
+
+
+def generate_cloud_chart_pinn_original(models, X, Y_true, norm_params,
+                                       grid_resolution=256, title_prefix="PINN原始预测"):
+    """生成PINN原始预测云图，并额外输出 5×2 的 PINN预测 vs 真实值对比图"""
+    print(f"\n🌤️  生成PINN原始预测云图（网格分辨率: {grid_resolution}x{grid_resolution}，y轴: 0-7000）...")
+
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+
+    x_min, x_max = -1000, 10000
+    y_min, y_max = 0, 10000
+
+    x_grid = np.linspace(x_min, x_max, grid_resolution)
+    y_grid = np.linspace(y_min, y_max, grid_resolution)
+    X_grid, Y_grid = np.meshgrid(x_grid, y_grid)
+
+    h_value, h_norm = get_representative_height_from_X(X, norm_params)
+    print(f"   规则网格绘图采用固定高度: {h_value:.0f} m" if h_value is not None else "   规则网格绘图未提供高度，默认使用0标准化高度")
+    grid_points_norm = build_grid_points_norm_with_height(X_grid, Y_grid, norm_params, h_norm)
+
+    print(f"   在{len(grid_points_norm)}个网格点上进行PINN预测...")
+    Y_grid_pred_norm = weighted_ensemble_predict(models, grid_points_norm)
+    Y_grid_pred_denorm = denormalize(Y_grid_pred_norm, norm_params['output_means'], norm_params['output_stds'])
+
+    pred_grids_raw = [
+        Y_grid_pred_denorm[:, 0].reshape(X_grid.shape),
+        Y_grid_pred_denorm[:, 1].reshape(X_grid.shape),
+        Y_grid_pred_denorm[:, 2].reshape(X_grid.shape),
+        Y_grid_pred_denorm[:, 3].reshape(X_grid.shape),
+        Y_grid_pred_denorm[:, 4].reshape(X_grid.shape),
+    ]
+
+    print("   🚀 创建带圆角飞行器掩码（改细版）...")
+    vehicle_mask = create_vehicle_mask_only(X_grid, Y_grid)
+
+    # 基础原始云图仍保留 3 个主变量，方便兼容原脚本输出
+    pressure_grid = pred_grids_raw[0].copy()
+    mach_grid = pred_grids_raw[4].copy()
+    temp_grid = pred_grids_raw[3].copy()
+    pressure_grid[vehicle_mask] = 0
+    mach_grid[vehicle_mask] = 0
+    temp_grid[vehicle_mask] = 0
+
+    pressure_masked = pressure_grid.copy()
+    mach_masked = mach_grid.copy()
+    temp_masked = temp_grid.copy()
+    pressure_masked[vehicle_mask] = np.nan
+    mach_masked[vehicle_mask] = np.nan
+    temp_masked[vehicle_mask] = np.nan
+
+    variable_names = ['压力 (Pa)', '马赫数', '温度 (K)']
+    short_names = ['压力', '马赫数', '温度']
+    data_grids = [pressure_masked, mach_masked, temp_masked]
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle(f'{title_prefix} - 流场云图（带圆角飞行器内部设为0，y轴: 0-7000）', fontsize=16, y=1.02)
+
+    for i, (var_name, short_name, data_grid) in enumerate(zip(variable_names, short_names, data_grids)):
+        ax1 = axes[0, i]
+        contour1 = ax1.contourf(X_grid, Y_grid, data_grid, levels=50, cmap='jet')
+
+        vehicle_boundary = np.array(FLIGHT_VEHICLE_BOUNDARY)
+        ax1.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1.5, label='飞行器边界')
+        rounded_points = vehicle_boundary[-16:-1]
+        ax1.plot(rounded_points[:, 0], rounded_points[:, 1], 'w-', linewidth=1.5, label='左上角圆角')
+        ax1.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.8, label='飞行器内部（设为0）')
+
+        ax1.set_title(f'{short_name} - PINN预测云图')
+        ax1.set_xlabel('x (mm)')
+        ax1.set_ylabel('y (mm)')
+        ax1.grid(False)
+        ax1.set_ylim(0, 7000)
+        plt.colorbar(contour1, ax=ax1, label=var_name)
+
+        ax2 = axes[1, i]
+        im = ax2.pcolormesh(X_grid, Y_grid, data_grid, cmap='jet', shading='auto')
+        ax2.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1.5, label='飞行器边界')
+        ax2.plot(rounded_points[:, 0], rounded_points[:, 1], 'w-', linewidth=1.5, label='左上角圆角')
+        ax2.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.8, label='飞行器内部（设为0）')
+
+        ax2.set_title(f'{short_name} - PINN预测热力图')
+        ax2.set_xlabel('x (mm)')
+        ax2.set_ylabel('y (mm)')
+        ax2.grid(False)
+        ax2.set_ylim(0, 7000)
+        plt.colorbar(im, ax=ax2, label=var_name)
+
+        if i == 0:
+            ax2.legend(loc='upper right', fontsize=8)
+
+    plt.tight_layout()
+
+    np.savez(f'{output_dir}/cloud_chart_pinn_original.npz',
+             X_grid=X_grid, Y_grid=Y_grid,
+             pressure_grid=pressure_grid,
+             mach_grid=mach_grid,
+             temp_grid=temp_grid,
+             vehicle_mask=vehicle_mask,
+             x_original=x_denorm,
+             y_original=y_denorm)
+
+    print(f"✅ PINN原始预测云图网格数据已保存")
+    save_path = f'{output_dir}/cloud_chart_pinn_original.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ PINN原始预测云图已保存: {save_path}")
+    plt.close(fig)
+
+    # ===== 生成 5×2 对比图：PINN预测 vs 真实值 =====
+    print("   🔄 生成 5×2 的 PINN预测与真实值对比图...")
+    try:
+        from scipy.spatial import ConvexHull, Delaunay
+        import matplotlib as mpl
+
+        fig_compare, axes_compare = plt.subplots(5, 2, figsize=(16, 34))
+        fig_compare.suptitle('PINN原始预测与真实值对比', fontsize=18, y=0.995)
+
+        points_xy = np.column_stack([x_denorm, y_denorm])
+        hull = ConvexHull(points_xy)
+        hull_pts = points_xy[hull.vertices]
+        tri = Delaunay(hull_pts)
+        grid_points_cmp = np.column_stack([X_grid.ravel(), Y_grid.ravel()])
+        inside_cmp = tri.find_simplex(grid_points_cmp) >= 0
+        outside_mask_cmp = (~inside_cmp).reshape(X_grid.shape)
+        total_mask = vehicle_mask | outside_mask_cmp
+
+        pred_grids_masked = []
+        for grid in pred_grids_raw:
+            g = grid.copy()
+            g[total_mask] = np.nan
+            pred_grids_masked.append(g)
+
+        variable_indices = [0, 1, 2, 3, 4]
+        variable_names_full = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+        colorbar_labels = ['压力 (Pa)', 'u速度', 'v速度', '温度 (K)', '马赫数']
+
+        cmap = mpl.cm.get_cmap('jet').copy()
+        cmap.set_bad('white')
+
+        for row, (var_idx, short_name, cbar_label) in enumerate(zip(variable_indices, variable_names_full, colorbar_labels)):
+            ax_pred = axes_compare[row, 0]
+            ax_true = axes_compare[row, 1]
+
+            pred_grid = pred_grids_masked[row]
+            data_true = Y_true_denorm[:, var_idx]
+            zi_true = griddata(points_xy, data_true, (X_grid, Y_grid), method='linear', fill_value=np.nan)
+            zi_true[total_mask] = np.nan
+
+            finite_pred = pred_grid[np.isfinite(pred_grid)]
+            finite_true = zi_true[np.isfinite(zi_true)]
+            if finite_pred.size > 0 and finite_true.size > 0:
+                vmin = np.nanmin([finite_pred.min(), finite_true.min()])
+                vmax = np.nanmax([finite_pred.max(), finite_true.max()])
+                if np.isclose(vmin, vmax):
+                    delta = max(abs(vmin) * 0.01, 1e-6)
+                    vmin -= delta
+                    vmax += delta
+            elif finite_pred.size > 0:
+                vmin, vmax = finite_pred.min(), finite_pred.max()
+            elif finite_true.size > 0:
+                vmin, vmax = finite_true.min(), finite_true.max()
+            else:
+                vmin, vmax = 0.0, 1.0
+
+            im_pred = ax_pred.pcolormesh(
+                X_grid, Y_grid, pred_grid,
+                cmap=cmap, shading='auto', vmin=vmin, vmax=vmax
+            )
+            ax_pred.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1)
+            ax_pred.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.9)
+            ax_pred.set_title(f'{short_name} - PINN预测')
+            ax_pred.set_xlabel('x (mm)')
+            ax_pred.set_ylabel('y (mm)')
+            ax_pred.set_xlim(-1000, 10000)
+            ax_pred.set_ylim(0, 10000)
+            ax_pred.grid(False)
+            plt.colorbar(im_pred, ax=ax_pred, label=cbar_label)
+
+            im_true = ax_true.pcolormesh(
+                X_grid, Y_grid, zi_true,
+                cmap=cmap, shading='auto', vmin=vmin, vmax=vmax
+            )
+            ax_true.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=1)
+            ax_true.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.9)
+            ax_true.set_title(f'{short_name} - 真实值（插值）')
+            ax_true.set_xlabel('x (mm)')
+            ax_true.set_ylabel('y (mm)')
+            ax_true.set_xlim(-1000, 10000)
+            ax_true.set_ylim(0, 10000)
+            ax_true.grid(False)
+            plt.colorbar(im_true, ax=ax_true, label=cbar_label)
+
+        plt.tight_layout(rect=[0, 0, 1, 0.992])
+        save_path_compare = f'{output_dir}/pinn_vs_truth_comparison.png'
+        plt.savefig(save_path_compare, dpi=300, bbox_inches='tight')
+        plt.close(fig_compare)
+        print(f"✅ 5×2 PINN预测与真实值对比图已保存: {save_path_compare}")
+
+    except Exception as e:
+        print(f"⚠️ 生成 5×2 PINN预测与真实值对比图失败: {e}")
+
+    return True
+
+def plot_comparison_scatter_fixed(X, Y_true, Y_pred, norm_params, title_prefix=""):
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+    Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+
+    variable_names = ['压力 (Pa)', 'u速度 (m/s)', 'v速度 (m/s)', '温度 (K)', '马赫数']
+    short_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    axes = axes.flatten()
+    fig.suptitle(f'{title_prefix}真实值与预测值对比散点图（5变量）', fontsize=16, y=0.98)
+
+    for i, (var_name, short_name) in enumerate(zip(variable_names, short_names)):
+        ax = axes[i]
+        y_true = Y_true_denorm[:, i]
+        y_pred = Y_pred_denorm[:, i]
+        valid_mask = np.isfinite(y_true) & np.isfinite(y_pred) & np.isfinite(y_denorm)
+        y_true = y_true[valid_mask]
+        y_pred = y_pred[valid_mask]
+        y_color = y_denorm[valid_mask]
+
+        if len(y_true) == 0:
+            ax.text(0.5, 0.5, '无有效数据', transform=ax.transAxes, ha='center', va='center')
+            ax.set_title(f'{short_name}对比')
+            continue
+
+        r2 = r2_score(y_true, y_pred)
+        mae = np.mean(np.abs(y_true - y_pred))
+
+        sc = ax.scatter(y_true, y_pred, c=y_color, cmap='viridis',
+                        s=20, alpha=0.65, edgecolors='none')
+
+        min_val = min(y_true.min(), y_pred.min())
+        max_val = max(y_true.max(), y_pred.max())
+        ax.plot([min_val, max_val], [min_val, max_val], 'r--', alpha=0.8, linewidth=1.8, label='完美预测线')
+
+        ax.set_title(f'{short_name}对比\nR² = {r2:.4f} | MAE = {mae:.4f}')
+        ax.set_xlabel('真实值')
+        ax.set_ylabel('预测值')
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc='lower right', fontsize=8)
+        plt.colorbar(sc, ax=ax, label='y坐标 (mm)')
+
+        ax.text(0.02, 0.98, f'数据点: {len(y_true)}',
+                transform=ax.transAxes, fontsize=8,
+                verticalalignment='top',
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.85))
+
+    axes[-1].axis('off')
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+
+    save_path = f'{output_dir}/scatter_comparison.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 5变量散点对比图已保存: {save_path}")
+
+    return fig
+
+
+def diagnose_plotting_issue(X, Y_true, Y_pred, norm_params):
+    print("\n🔍 诊断绘图问题...")
+    x_denorm = X[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_true_denorm = denormalize(Y_true, norm_params['output_means'], norm_params['output_stds'])
+    Y_pred_denorm = denormalize(Y_pred, norm_params['output_means'], norm_params['output_stds'])
+
+    print("📊 数据统计:")
+    print(f"  x范围: [{x_denorm.min():.2f}, {x_denorm.max():.2f}]")
+    print(f"  y范围: [{y_denorm.min():.2f}, {y_denorm.max():.2f}]")
+    print(f"  在0-7000范围内的y值数量: {((y_denorm >= 0) & (y_denorm <= 7000)).sum()}/{len(y_denorm)}")
+
+    print("\n📊 输出变量统计:")
+    variable_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+    for i, name in enumerate(variable_names):
+        y_true = Y_true_denorm[:, i]
+        y_pred = Y_pred_denorm[:, i]
+        print(f"  {name}:")
+        print(f"    真实值范围: [{y_true.min():.2f}, {y_true.max():.2f}]")
+        print(f"    预测值范围: [{y_pred.min():.2f}, {y_pred.max():.2f}]")
+        print(f"    是否有NaN: 真实值={np.isnan(y_true).any()}, 预测值={np.isnan(y_pred).any()}")
+        print(f"    是否有Inf: 真实值={np.isinf(y_true).any()}, 预测值={np.isinf(y_pred).any()}")
+
+    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    fig.suptitle('数据诊断图', fontsize=16)
+
+    ax1 = axes[0, 0]
+    ax1.hist(y_denorm, bins=50, edgecolor='black', alpha=0.7)
+    ax1.axvline(x=0, color='r', linestyle='--', alpha=0.5, label='y=0')
+    ax1.axvline(x=7000, color='r', linestyle='--', alpha=0.5, label='y=7000')
+    ax1.set_title('y坐标分布')
+    ax1.set_xlabel('y坐标')
+    ax1.set_ylabel('频数')
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = axes[0, 1]
+    sc2 = ax2.scatter(x_denorm, y_denorm, s=10, alpha=0.5, c='blue')
+    ax2.set_title('数据点分布')
+    ax2.set_xlabel('x坐标')
+    ax2.set_ylabel('y坐标')
+    ax2.axhline(y=0, color='r', linestyle='--', alpha=0.5)
+    ax2.axhline(y=7000, color='r', linestyle='--', alpha=0.5)
+    ax2.grid(True, alpha=0.3)
+
+    ax3 = axes[0, 2]
+    if len(x_denorm) > 0 and len(y_denorm) > 0:
+        h = ax3.hist2d(x_denorm, y_denorm, bins=(50, 50), cmap='viridis')
+        plt.colorbar(h[3], ax=ax3)
+    ax3.set_title('数据密度热图')
+    ax3.set_xlabel('x坐标')
+    ax3.set_ylabel('y坐标')
+    ax3.axhline(y=0, color='r', linestyle='--', alpha=0.5)
+    ax3.axhline(y=7000, color='r', linestyle='--', alpha=0.5)
+    ax3.grid(True, alpha=0.3)
+
+    for i, name in enumerate(variable_names):
+        ax = axes[1, i]
+        y_true = Y_true_denorm[:, i]
+        if len(y_true) > 0:
+            valid_mask = np.isfinite(y_true)
+            y_true_valid = y_true[valid_mask]
+            if len(y_true_valid) > 0:
+                ax.hist(y_true_valid, bins=50, edgecolor='black', alpha=0.7)
+                ax.set_title(f'{name}分布')
+                ax.set_xlabel(name)
+                ax.set_ylabel('频数')
+                ax.grid(True, alpha=0.3)
+            else:
+                ax.text(0.5, 0.5, f'{name}: 无有效数据',
+                        transform=ax.transAxes, ha='center', va='center')
+        else:
+            ax.text(0.5, 0.5, f'{name}: 无数据',
+                    transform=ax.transAxes, ha='center', va='center')
+
+    plt.tight_layout()
+    fig.savefig(f'{output_dir}/data_diagnostic_plot.png', dpi=300, bbox_inches='tight')
+    print(f"\n✅ 诊断完成，诊断图已保存到: {output_dir}/data_diagnostic_plot.png")
+    return fig
+
+
+def plot_absolute_error_cloud(models, X_test, Y_test, norm_params):
+    print(f"\n📊 生成5变量绝对误差云图...")
+    x_denorm = X_test[:, 0] * norm_params['input_stds'][0] + norm_params['input_means'][0]
+    y_denorm = X_test[:, 1] * norm_params['input_stds'][1] + norm_params['input_means'][1]
+    Y_test_denorm = denormalize(Y_test, norm_params['output_means'], norm_params['output_stds'])
+
+    Y_pred_norm = weighted_ensemble_predict(models, X_test)
+    Y_pred_denorm = denormalize(Y_pred_norm, norm_params['output_means'], norm_params['output_stds'])
+
+    x_min, x_max = x_denorm.min(), x_denorm.max()
+    y_min, y_max = 0, 10000
+
+    grid_resolution = 200
+    x_grid = np.linspace(x_min, x_max, grid_resolution)
+    y_grid = np.linspace(y_min, y_max, grid_resolution)
+    X_grid, Y_grid = np.meshgrid(x_grid, y_grid)
+
+    vehicle_mask = create_vehicle_mask_only(X_grid, Y_grid)
+
+    variable_names = ['压力 (Pa)', 'u速度 (m/s)', 'v速度 (m/s)', '温度 (K)', '马赫数']
+    short_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+
+    fig, axes = plt.subplots(3, 2, figsize=(16, 18))
+    axes = axes.flatten()
+    fig.suptitle('5变量绝对误差云图', fontsize=18, y=0.98)
+
+    for i, (var_name, short_name) in enumerate(zip(variable_names, short_names)):
+        ax = axes[i]
+        zi_true = griddata((x_denorm, y_denorm), Y_test_denorm[:, i],
+                           (X_grid, Y_grid), method='cubic')
+        zi_pred = griddata((x_denorm, y_denorm), Y_pred_denorm[:, i],
+                           (X_grid, Y_grid), method='cubic')
+
+        zi_error = np.abs(zi_pred - zi_true)
+        zi_error_masked = np.ma.masked_where(vehicle_mask | np.isnan(zi_error), zi_error)
+        error_values = zi_error_masked.compressed()
+
+        if error_values.size > 0:
+            vmax = np.percentile(error_values, 95)
+            if not np.isfinite(vmax) or vmax <= 0:
+                vmax = np.nanmax(error_values) if np.isfinite(np.nanmax(error_values)) else 1.0
+            vmax = max(vmax, 1e-12)
+            levels = np.linspace(0, vmax, 40)
+
+            contour = ax.contourf(X_grid, Y_grid, zi_error_masked,
+                                  levels=levels, cmap='hot_r',
+                                  alpha=0.95, extend='max')
+
+            try:
+                contour_lines = ax.contour(X_grid, Y_grid, zi_error_masked,
+                                           levels=10, colors='black',
+                                           linewidths=0.4, alpha=0.4)
+                ax.clabel(contour_lines, inline=True, fontsize=6, fmt='%.2f')
+            except Exception:
+                pass
+
+            vehicle_boundary = np.array(FLIGHT_VEHICLE_BOUNDARY)
+            ax.plot(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'w-', linewidth=2, alpha=0.9)
+            ax.fill(vehicle_boundary[:, 0], vehicle_boundary[:, 1], 'white', alpha=0.95)
+
+            info_text = (
+                f'最大值: {np.max(error_values):.2f}\n'
+                f'平均值: {np.mean(error_values):.2f}\n'
+                f'中位数: {np.median(error_values):.2f}\n'
+                f'标准差: {np.std(error_values):.2f}'
+            )
+            ax.text(0.02, 0.98, info_text,
+                    transform=ax.transAxes, fontsize=8,
+                    bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9),
+                    verticalalignment='top')
+
+            cbar = plt.colorbar(contour, ax=ax, label=f'{var_name}误差')
+            cbar.ax.tick_params(labelsize=9)
+        else:
+            ax.text(0.5, 0.5, '无有效误差数据', transform=ax.transAxes,
+                    ha='center', va='center')
+
+        ax.set_title(f'{short_name} - 绝对误差', fontsize=13, fontweight='bold')
+        ax.set_xlabel('x (mm)', fontsize=11)
+        ax.set_ylabel('y (mm)', fontsize=11)
+        ax.grid(True, alpha=0.2, linestyle='--')
+        ax.set_ylim(0, 10000)
+        ax.text(0.98, 0.02, f'网格: {grid_resolution}×{grid_resolution}',
+                transform=ax.transAxes, fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="white", alpha=0.7),
+                verticalalignment='bottom', horizontalalignment='right')
+
+    axes[-1].axis('off')
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    print(f"✅ 5变量绝对误差云图绘制完成")
+
+    save_path = f'{output_dir}/absolute_error_cloud.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    print(f"✅ 5变量绝对误差云图已保存: {save_path}")
+
+    return fig
+
+
+def visualize_cascaded_correction_comparison(cascaded_corrector, X_test, Y_test, norm_params):
+    """可视化PINN原始预测和校正后对比"""
+
+    print("\n📊 可视化级联校正效果对比...")
+
+    # 获取预测结果
+    predictions = cascaded_corrector.predict(X_test, return_intermediate=True)
+    Y_test_denorm = denormalize(Y_test,
+                                norm_params['output_means'],
+                                norm_params['output_stds'])
+
+    # 温度对比图
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle('PINN + XGBoost级联校正效果对比', fontsize=16, y=1.02)
+
+    # 真实温度分布
+    ax1 = axes[0, 0]
+    sc1 = ax1.scatter(X_test[:, 0], X_test[:, 1], c=Y_test_denorm[:, 3],
+                      cmap='coolwarm', s=20, alpha=0.8)
+    plt.colorbar(sc1, ax=ax1, label='真实温度 (K)')
+    ax1.set_title('真实温度分布')
+    ax1.set_xlabel('x坐标 (归一化)')
+    ax1.set_ylabel('y坐标 (归一化)')
+    ax1.grid(True, alpha=0.3)
+
+    # PINN预测温度
+    ax2 = axes[0, 1]
+    sc2 = ax2.scatter(X_test[:, 0], X_test[:, 1], c=predictions['pinn_pred_denorm'][:, 3],
+                      cmap='coolwarm', s=20, alpha=0.8)
+    plt.colorbar(sc2, ax=ax2, label='PINN预测温度 (K)')
+    ax2.set_title('PINN预测温度')
+    ax2.set_xlabel('x坐标 (归一化)')
+    ax2.set_ylabel('y坐标 (归一化)')
+    ax2.grid(True, alpha=0.3)
+
+    # XGBoost校正后温度
+    ax3 = axes[0, 2]
+    sc3 = ax3.scatter(X_test[:, 0], X_test[:, 1], c=predictions['corrected_pred_denorm'][:, 3],
+                      cmap='coolwarm', s=20, alpha=0.8)
+    plt.colorbar(sc3, ax=ax3, label='校正后温度 (K)')
+    ax3.set_title('PINN + XGBoost校正温度')
+    ax3.set_xlabel('x坐标 (归一化)')
+    ax3.set_ylabel('y坐标 (归一化)')
+    ax3.grid(True, alpha=0.3)
+
+    # PINN温度误差
+    ax4 = axes[1, 0]
+    pinn_error = np.abs(Y_test_denorm[:, 3] - predictions['pinn_pred_denorm'][:, 3])
+    sc4 = ax4.scatter(X_test[:, 0], X_test[:, 1], c=pinn_error,
+                      cmap='Reds', s=20, alpha=0.8)
+    plt.colorbar(sc4, ax=ax4, label='PINN温度误差 (K)')
+    ax4.set_title(f'PINN温度误差\nMAE = {np.mean(pinn_error):.2f}K')
+    ax4.set_xlabel('x坐标 (归一化)')
+    ax4.set_ylabel('y坐标 (归一化)')
+    ax4.grid(True, alpha=0.3)
+
+    # 校正后温度误差
+    ax5 = axes[1, 1]
+    corrected_error = np.abs(Y_test_denorm[:, 3] - predictions['corrected_pred_denorm'][:, 3])
+    sc5 = ax5.scatter(X_test[:, 0], X_test[:, 1], c=corrected_error,
+                      cmap='Reds', s=20, alpha=0.8)
+    plt.colorbar(sc5, ax=ax5, label='校正后温度误差 (K)')
+    ax5.set_title(f'校正后温度误差\nMAE = {np.mean(corrected_error):.2f}K')
+    ax5.set_xlabel('x坐标 (归一化)')
+    ax5.set_ylabel('y坐标 (归一化)')
+    ax5.grid(True, alpha=0.3)
+
+    # 温度误差对比（前50个样本）
+    ax6 = axes[1, 2]
+    n_samples = min(50, len(pinn_error))
+    x_axis = np.arange(n_samples)
+    ax6.bar(x_axis - 0.2, pinn_error[:n_samples], width=0.4, label='PINN误差', alpha=0.7)
+    ax6.bar(x_axis + 0.2, corrected_error[:n_samples], width=0.4, label='校正后误差', alpha=0.7)
+    ax6.set_title('温度误差对比（前50个样本）')
+    ax6.set_xlabel('样本索引')
+    ax6.set_ylabel('绝对误差 (K)')
+    ax6.legend()
+    ax6.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    # 保存图像
+    save_path = f'{output_dir}/cascaded_correction_comparison.png'
+    plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.close()
+
+    print(f"✅ 级联校正对比图已保存: {save_path}")
+
+    return fig
+
+
+def plot_r2_comparison_training_test(cascaded_corrector, X_train, Y_train, X_test, Y_test, norm_params, output_dir):
+    """
+    绘制校正后模型在训练集和测试集上的R²对比图（全变量）
+
+    参数：
+    - cascaded_corrector: 训练好的级联校正器
+    - X_train, Y_train: 训练集数据（归一化后）
+    - X_test, Y_test: 测试集数据（归一化后）
+    - norm_params: 归一化参数
+    - output_dir: 输出目录
+    """
+    print("\n📊 计算训练集和测试集R²对比（全变量）...")
+
+    if cascaded_corrector is None or cascaded_corrector.pinn_models is None:
+        print("❌ 校正器未加载，无法计算R²对比")
+        return None
+
+    # 反归一化真实值
+    def denormalize_batch(data, means, stds):
+        data_denorm = data.copy()
+        for i in range(data.shape[1]):
+            data_denorm[:, i] = data[:, i] * stds[i] + means[i]
+        return data_denorm
+
+    Y_train_denorm = denormalize_batch(Y_train, norm_params['output_means'], norm_params['output_stds'])
+    Y_test_denorm = denormalize_batch(Y_test, norm_params['output_means'], norm_params['output_stds'])
+
+    # 获取预测结果
+    # 训练集预测
+    train_predictions = cascaded_corrector.predict(X_train, return_intermediate=True)
+    # 测试集预测
+    test_predictions = cascaded_corrector.predict(X_test, return_intermediate=True)
+
+    if train_predictions is None or test_predictions is None:
+        print("❌ 预测失败，无法计算R²对比")
+        return None
+
+    # 提取所有三个变量的数据
+    variable_names = ['压力 (Pa)', '马赫数', '温度 (K)']
+    short_names = ['压力', 'u速度', 'v速度', '温度', '马赫数']
+
+    # 初始化存储R²的字典
+    train_r2_pinn = {'压力': [], '马赫数': [], '温度': [], '整体': []}
+    train_r2_corrected = {'压力': [], '马赫数': [], '温度': [], '整体': []}
+    test_r2_pinn = {'压力': [], '马赫数': [], '温度': [], '整体': []}
+    test_r2_corrected = {'压力': [], '马赫数': [], '温度': [], '整体': []}
+
+    from sklearn.metrics import r2_score
+    import numpy as np
+
+    # 计算每个变量的R²
+    for i, var_name in enumerate(short_names):
+        # 训练集
+        train_true_var = Y_train_denorm[:, i]
+        train_pinn_var = train_predictions['pinn_pred_denorm'][:, i]
+        train_corrected_var = train_predictions['corrected_pred_denorm'][:, i]
+
+        train_r2_pinn[var_name] = r2_score(train_true_var, train_pinn_var)
+        train_r2_corrected[var_name] = r2_score(train_true_var, train_corrected_var)
+
+        # 测试集
+        test_true_var = Y_test_denorm[:, i]
+        test_pinn_var = test_predictions['pinn_pred_denorm'][:, i]
+        test_corrected_var = test_predictions['corrected_pred_denorm'][:, i]
+
+        test_r2_pinn[var_name] = r2_score(test_true_var, test_pinn_var)
+        test_r2_corrected[var_name] = r2_score(test_true_var, test_corrected_var)
+
+    # 计算整体R²（所有变量的加权平均）
+    def calculate_overall_r2(y_true, y_pred):
+        """计算整体R²（所有变量的平均值）"""
+        r2_scores = []
+        for i in range(y_true.shape[1]):
+            r2 = r2_score(y_true[:, i], y_pred[:, i])
+            r2_scores.append(r2)
+        return np.mean(r2_scores)
+
+    # 训练集整体R²
+    train_r2_pinn['整体'] = calculate_overall_r2(Y_train_denorm, train_predictions['pinn_pred_denorm'])
+    train_r2_corrected['整体'] = calculate_overall_r2(Y_train_denorm, train_predictions['corrected_pred_denorm'])
+
+    # 测试集整体R²
+    test_r2_pinn['整体'] = calculate_overall_r2(Y_test_denorm, test_predictions['pinn_pred_denorm'])
+    test_r2_corrected['整体'] = calculate_overall_r2(Y_test_denorm, test_predictions['corrected_pred_denorm'])
+
+    # 计算R²提升
+    def calculate_improvement(original_dict, corrected_dict):
+        return {key: corrected_dict[key] - original_dict[key] for key in original_dict}
+
+    train_r2_improvement = calculate_improvement(train_r2_pinn, train_r2_corrected)
+    test_r2_improvement = calculate_improvement(test_r2_pinn, test_r2_corrected)
+
+    print(f"\n📊 R²对比结果（训练集）:")
+    for var in short_names + ['整体']:
+        print(
+            f"  {var}: PINN={train_r2_pinn[var]:.6f}, 校正后={train_r2_corrected[var]:.6f}, 提升={train_r2_improvement[var]:.6f}")
+
+    print(f"\n📊 R²对比结果（测试集）:")
+    for var in short_names + ['整体']:
+        print(
+            f"  {var}: PINN={test_r2_pinn[var]:.6f}, 校正后={test_r2_corrected[var]:.6f}, 提升={test_r2_improvement[var]:.6f}")
+
+    # ==================== 创建对比图 ====================
+
+    # 1. 主对比图：训练集 vs 测试集的整体R²对比
+    fig1, axes1 = plt.subplots(2, 2, figsize=(15, 12))
+    fig1.suptitle('PINN+XGBoost级联系统 R²对比分析 (全变量)', fontsize=16, fontweight='bold', y=1.02)
+
+    # 1.1 整体R²对比柱状图
+    ax1 = axes1[0, 0]
+    datasets = ['训练集', '测试集']
+    overall_pinn = [train_r2_pinn['整体'], test_r2_pinn['整体']]
+    overall_corrected = [train_r2_corrected['整体'], test_r2_corrected['整体']]
+
+    x = np.arange(len(datasets))
+    width = 0.35
+
+    bars1 = ax1.bar(x - width / 2, overall_pinn, width, label='PINN原始', color='#3498db', alpha=0.8)
+    bars2 = ax1.bar(x + width / 2, overall_corrected, width, label='PINN+XGBoost校正', color='#e74c3c', alpha=0.8)
+
+    ax1.set_xlabel('数据集', fontsize=12, fontweight='bold')
+    ax1.set_ylabel('整体R²分数', fontsize=12, fontweight='bold')
+    ax1.set_title('整体R²分数对比 (所有变量平均)', fontsize=14)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(datasets)
+    ax1.set_ylim([0, 1.1])
+    ax1.legend()
+    ax1.grid(True, alpha=0.3, axis='y')
+
+    # 在柱子上添加数值标签
+    for bars, values in zip([bars1, bars2], [overall_pinn, overall_corrected]):
+        for bar, value in zip(bars, values):
+            height = bar.get_height()
+            ax1.text(bar.get_x() + bar.get_width() / 2., height + 0.01,
+                     f'{value:.4f}', ha='center', va='bottom', fontsize=10, fontweight='bold')
+
+    # 1.2 各变量R²对比（训练集）
+    ax2 = axes1[0, 1]
+    x_vars = np.arange(len(short_names))
+    width = 0.35
+
+    train_pinn_values = [train_r2_pinn[var] for var in short_names]
+    train_corrected_values = [train_r2_corrected[var] for var in short_names]
+
+    bars1 = ax2.bar(x_vars - width / 2, train_pinn_values, width, label='PINN原始', color='#3498db', alpha=0.8)
+    bars2 = ax2.bar(x_vars + width / 2, train_corrected_values, width, label='PINN+XGBoost校正', color='#e74c3c',
+                    alpha=0.8)
+
+    ax2.set_xlabel('物理量', fontsize=12, fontweight='bold')
+    ax2.set_ylabel('R²分数', fontsize=12, fontweight='bold')
+    ax2.set_title('训练集 - 各变量R²对比', fontsize=14)
+    ax2.set_xticks(x_vars)
+    ax2.set_xticklabels(short_names)
+    ax2.set_ylim([0, 1.1])
+    ax2.legend()
+    ax2.grid(True, alpha=0.3, axis='y')
+
+    # 1.3 各变量R²对比（测试集）
+    ax3 = axes1[1, 0]
+    test_pinn_values = [test_r2_pinn[var] for var in short_names]
+    test_corrected_values = [test_r2_corrected[var] for var in short_names]
+
+    bars1 = ax3.bar(x_vars - width / 2, test_pinn_values, width, label='PINN原始', color='#3498db', alpha=0.8)
+    bars2 = ax3.bar(x_vars + width / 2, test_corrected_values, width, label='PINN+XGBoost校正', color='#e74c3c',
+                    alpha=0.8)
+
+    ax3.set_xlabel('物理量', fontsize=12, fontweight='bold')
+    ax3.set_ylabel('R²分数', fontsize=12, fontweight='bold')
+    ax3.set_title('测试集 - 各变量R²对比', fontsize=14)
+    ax3.set_xticks(x_vars)
+    ax3.set_xticklabels(short_names)
+    ax3.set_ylim([0, 1.1])
+    ax3.legend()
+    ax3.grid(True, alpha=0.3, axis='y')
+
+    # 1.4 R²提升对比
+    ax4 = axes1[1, 1]
+    improvement_values = [test_r2_improvement[var] for var in short_names]
+    colors = ['#2ecc71' if imp >= 0 else '#e74c3c' for imp in improvement_values]
+
+    bars = ax4.bar(x_vars, improvement_values, color=colors, alpha=0.8)
+    ax4.set_xlabel('物理量', fontsize=12, fontweight='bold')
+    ax4.set_ylabel('R²提升 (校正后-原始)', fontsize=12, fontweight='bold')
+    ax4.set_title('测试集 - XGBoost校正带来的R²提升', fontsize=14)
+    ax4.axhline(y=0, color='black', linestyle='-', linewidth=1)
+    ax4.set_xticks(x_vars)
+    ax4.set_xticklabels(short_names)
+    ax4.grid(True, alpha=0.3, axis='y')
+
+    # 添加数值标签
+    for bar, imp in zip(bars, improvement_values):
+        height = bar.get_height()
+        va = 'bottom' if height >= 0 else 'top'
+        y_offset = 0.005 if height >= 0 else -0.005
+        ax4.text(bar.get_x() + bar.get_width() / 2., height + y_offset,
+                 f'{imp:.6f}', ha='center', va=va, fontsize=9,
+                 fontweight='bold' if imp >= 0 else 'normal')
+
+    plt.tight_layout()
+
+    # 保存图像
+    save_path1 = f'{output_dir}/r2_comparison_all_variables.png'
+    plt.savefig(save_path1, dpi=300, bbox_inches='tight')
+    print(f"✅ 全变量R²对比图已保存: {save_path1}")
+    plt.close(fig1)
+
+    # 2. 简化版整体R²对比图
+    fig2, ax2 = plt.subplots(figsize=(10, 6))
+
+    # 准备数据
+    x = np.arange(2)  # 训练集、测试集
+    width = 0.35
+
+    # 整体R²对比
+    train_overall = [train_r2_pinn['整体'], train_r2_corrected['整体']]
+    test_overall = [test_r2_pinn['整体'], test_r2_corrected['整体']]
+
+    bar1 = ax2.bar(0, train_overall[0], width, label='PINN原始 (训练集)', color='#3498db', alpha=0.7)
+    bar2 = ax2.bar(0 + width, train_overall[1], width, label='校正后 (训练集)', color='#e74c3c', alpha=0.7)
+    bar3 = ax2.bar(1, test_overall[0], width, label='PINN原始 (测试集)', color='#3498db', alpha=0.5)
+    bar4 = ax2.bar(1 + width, test_overall[1], width, label='校正后 (测试集)', color='#e74c3c', alpha=0.5)
+
+    ax2.set_xlabel('数据集', fontsize=14, fontweight='bold')
+    ax2.set_ylabel('整体R²分数', fontsize=14, fontweight='bold')
+    ax2.set_title('PINN+XGBoost级联系统整体R²对比', fontsize=16, fontweight='bold', pad=20)
+    ax2.set_xticks([0.175, 1.175])
+    ax2.set_xticklabels(['训练集', '测试集'], fontsize=12, fontweight='bold')
+    ax2.set_ylim([0, 1.1])
+    ax2.legend(fontsize=11)
+    ax2.grid(True, alpha=0.3, axis='y')
+
+    # 添加数值标签
+    for bar, value in zip([bar1, bar2, bar3, bar4],
+                          [train_overall[0], train_overall[1], test_overall[0], test_overall[1]]):
+        for b, v in zip(bar, value):
+            height = b.get_height()
+            ax2.text(b.get_x() + b.get_width() / 2., height + 0.01,
+                     f'{v:.4f}', ha='center', va='bottom', fontsize=10, fontweight='bold')
+
+    # 添加提升信息
+    train_improvement = train_overall[1] - train_overall[0]
+    test_improvement = test_overall[1] - test_overall[0]
+
+    summary_text = (f"训练集提升: {train_improvement:.6f}  |  "
+                    f"测试集提升: {test_improvement:.6f}")
+    ax2.text(0.5, 1.05, summary_text, transform=ax2.transAxes,
+             ha='center', va='bottom', fontsize=12,
+             bbox=dict(boxstyle="round,pad=0.3", facecolor="lightyellow", alpha=0.8))
+
+    plt.tight_layout()
+
+    # 保存简化版图像
+    save_path2 = f'{output_dir}/r2_comparison_overall_simple.png'
+    plt.savefig(save_path2, dpi=300, bbox_inches='tight')
+    print(f"✅ 简化版整体R²对比图已保存: {save_path2}")
+    plt.close(fig2)
+
+    # 3. 详细的R²数据表格图
+    fig3, ax3 = plt.subplots(figsize=(12, 8))
+    ax3.axis('tight')
+    ax3.axis('off')
+
+    # 准备表格数据
+    table_data = []
+    headers = ['数据集', '模型', '压力 R²', '马赫数 R²', '温度 R²', '整体 R²']
+
+    # 训练集数据
+    table_data.append(['训练集', 'PINN原始',
+                       f'{train_r2_pinn["压力"]:.6f}',
+                       f'{train_r2_pinn["马赫数"]:.6f}',
+                       f'{train_r2_pinn["温度"]:.6f}',
+                       f'{train_r2_pinn["整体"]:.6f}'])
+    table_data.append(['训练集', 'PINN+XGBoost',
+                       f'{train_r2_corrected["压力"]:.6f}',
+                       f'{train_r2_corrected["马赫数"]:.6f}',
+                       f'{train_r2_corrected["温度"]:.6f}',
+                       f'{train_r2_corrected["整体"]:.6f}'])
+    table_data.append(['训练集', 'R²提升',
+                       f'{train_r2_improvement["压力"]:+.6f}',
+                       f'{train_r2_improvement["马赫数"]:+.6f}',
+                       f'{train_r2_improvement["温度"]:+.6f}',
+                       f'{train_r2_improvement["整体"]:+.6f}'])
+
+    table_data.append(['---', '---', '---', '---', '---', '---'])  # 分隔线
+
+    # 测试集数据
+    table_data.append(['测试集', 'PINN原始',
+                       f'{test_r2_pinn["压力"]:.6f}',
+                       f'{test_r2_pinn["马赫数"]:.6f}',
+                       f'{test_r2_pinn["温度"]:.6f}',
+                       f'{test_r2_pinn["整体"]:.6f}'])
+    table_data.append(['测试集', 'PINN+XGBoost',
+                       f'{test_r2_corrected["压力"]:.6f}',
+                       f'{test_r2_corrected["马赫数"]:.6f}',
+                       f'{test_r2_corrected["温度"]:.6f}',
+                       f'{test_r2_corrected["整体"]:.6f}'])
+    table_data.append(['测试集', 'R²提升',
+                       f'{test_r2_improvement["压力"]:+.6f}',
+                       f'{test_r2_improvement["马赫数"]:+.6f}',
+                       f'{test_r2_improvement["温度"]:+.6f}',
+                       f'{test_r2_improvement["整体"]:+.6f}'])
+
+    # 创建表格
+    table = ax3.table(cellText=table_data, colLabels=headers,
+                      cellLoc='center', loc='center',
+                      colColours=['#f2f2f2'] * 6)
+
+    # 格式化表格
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    table.scale(1.2, 2)
+
+    # 设置标题
+    ax3.set_title('PINN+XGBoost级联系统 R²性能详细对比表',
+                  fontsize=16, fontweight='bold', pad=20)
+
+    plt.tight_layout()
+
+    # 保存表格图
+    save_path3 = f'{output_dir}/r2_comparison_table.png'
+    plt.savefig(save_path3, dpi=300, bbox_inches='tight')
+    print(f"✅ R²对比表格图已保存: {save_path3}")
+    plt.close(fig3)
+
+    # 保存详细的R²数据到JSON文件
+    r2_data = {
+        'training_set': {
+            'pinn': {
+                'pressure': float(train_r2_pinn['压力']),
+                'mach': float(train_r2_pinn['马赫数']),
+                'temperature': float(train_r2_pinn['温度']),
+                'overall': float(train_r2_pinn['整体'])
+            },
+            'corrected': {
+                'pressure': float(train_r2_corrected['压力']),
+                'mach': float(train_r2_corrected['马赫数']),
+                'temperature': float(train_r2_corrected['温度']),
+                'overall': float(train_r2_corrected['整体'])
+            },
+            'improvement': {
+                'pressure': float(train_r2_improvement['压力']),
+                'mach': float(train_r2_improvement['马赫数']),
+                'temperature': float(train_r2_improvement['温度']),
+                'overall': float(train_r2_improvement['整体'])
+            }
+        },
+        'test_set': {
+            'pinn': {
+                'pressure': float(test_r2_pinn['压力']),
+                'mach': float(test_r2_pinn['马赫数']),
+                'temperature': float(test_r2_pinn['温度']),
+                'overall': float(test_r2_pinn['整体'])
+            },
+            'corrected': {
+                'pressure': float(test_r2_corrected['压力']),
+                'mach': float(test_r2_corrected['马赫数']),
+                'temperature': float(test_r2_corrected['温度']),
+                'overall': float(test_r2_corrected['整体'])
+            },
+            'improvement': {
+                'pressure': float(test_r2_improvement['压力']),
+                'mach': float(test_r2_improvement['马赫数']),
+                'temperature': float(test_r2_improvement['温度']),
+                'overall': float(test_r2_improvement['整体'])
+            }
+        },
+        'summary': {
+            'avg_pinn_overall': float((train_r2_pinn['整体'] + test_r2_pinn['整体']) / 2),
+            'avg_corrected_overall': float((train_r2_corrected['整体'] + test_r2_corrected['整体']) / 2),
+            'avg_improvement_overall': float((train_r2_improvement['整体'] + test_r2_improvement['整体']) / 2),
+            'best_improvement': max(train_r2_improvement.values(), test_r2_improvement.values()),
+            'worst_improvement': min(train_r2_improvement.values(), test_r2_improvement.values())
+        }
+    }
+
+    import json
+    with open(f'{output_dir}/r2_comparison_all_data.json', 'w', encoding='utf-8') as f:
+        json.dump(r2_data, f, indent=4, ensure_ascii=False)
+
+    print(f"✅ 详细R²对比数据已保存: {output_dir}/r2_comparison_all_data.json")
+
+    # 打印总结
+    print(f"\n📋 R²对比总结:")
+    print(f"  训练集整体R²: PINN={train_r2_pinn['整体']:.6f}, 校正后={train_r2_corrected['整体']:.6f}")
+    print(f"  测试集整体R²: PINN={test_r2_pinn['整体']:.6f}, 校正后={test_r2_corrected['整体']:.6f}")
+    print(f"  平均整体R²提升: {r2_data['summary']['avg_improvement_overall']:.6f}")
+    print(f"  最佳R²提升: {r2_data['summary']['best_improvement']:.6f}")
+    print(f"  最差R²提升: {r2_data['summary']['worst_improvement']:.6f}")
+
+    return fig1, fig2, fig3
+
+
+
+class SimpleCascadedCorrector:
+    """简化的级联校正器，完全避免pickle序列化问题"""
+
+    def __init__(self, model_dir=None):
+        self.model_dir = model_dir
+        self.pinn_models = None
+        self.xgboost_corrector = None
+        self.norm_params = None
+
+    def save_system(self, pinn_models, xgboost_corrector, norm_params, output_dir):
+        """保存系统组件到指定目录"""
+        print("💾 保存简化的级联系统...")
+
+        for i, model in enumerate(pinn_models):
+            model_path = f'{output_dir}/pinn_model_{i + 1}.keras'
+            model.compile(
+                optimizer=keras.optimizers.Adam(learning_rate=0.001),
+                loss='mse',
+                metrics=['mae']
+            )
+            model.save(model_path)
+            print(f"   保存PINN模型 {i + 1} 为Keras格式: {model_path}")
+
+        xgboost_corrector.save(f'{output_dir}/xgboost_corrector.pkl')
+        print("   保存XGBoost校正器")
+
+        with open(f'{output_dir}/norm_params.json', 'w', encoding='utf-8') as f:
+            json.dump(norm_params, f, indent=4, ensure_ascii=False)
+        print("   保存归一化参数")
+
+        config = {
+            'pinn_models': [f'pinn_model_{i + 1}.keras' for i in range(len(pinn_models))],
+            'xgboost_corrector': 'xgboost_corrector.pkl',
+            'norm_params': 'norm_params.json',
+            'created_time': pd.Timestamp.now().isoformat()
+        }
+
+        with open(f'{output_dir}/system_config.json', 'w', encoding='utf-8') as f:
+            json.dump(config, f, indent=4, ensure_ascii=False)
+
+        print(f"✅ 系统已保存到: {output_dir}")
+        self.model_dir = output_dir
+        self.pinn_models = pinn_models
+        self.xgboost_corrector = xgboost_corrector
+        self.norm_params = norm_params
+        return self
+
+    def load_system(self, model_dir):
+        """从目录加载系统组件"""
+        print(f"💾 从 {model_dir} 加载系统...")
+        config_path = f'{model_dir}/system_config.json'
+        if not os.path.exists(config_path):
+            print(f"❌ 配置文件不存在: {config_path}")
+            return None
+
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+
+        pinn_models = []
+        custom_objects = {
+            'PhysicsFeaturesLayer': PhysicsFeaturesLayer,
+            'WeightedPhysicsLoss': WeightedPhysicsLoss,
+            'custom_weighted_loss': custom_weighted_loss_wrapper(3.0, 1.0),
+            'custom_weighted_loss_wrapper': custom_weighted_loss_wrapper
+        }
+
+        try:
+            keras.config.enable_unsafe_deserialization()
+        except Exception:
+            pass
+
+        for model_file in config['pinn_models']:
+            model_path = f'{model_dir}/{model_file}'
+            if os.path.exists(model_path):
+                try:
+                    model = keras.models.load_model(model_path, custom_objects=custom_objects, compile=False)
+                    pinn_models.append(model)
+                    print(f"   加载PINN模型: {model_file}")
+                except Exception as e:
+                    print(f"❌ 加载模型 {model_file} 失败: {e}")
+                    pinn_models.append(None)
+            else:
+                print(f"⚠️ 模型文件不存在: {model_path}")
+                pinn_models.append(None)
+
+        xgb_path = f'{model_dir}/{config["xgboost_corrector"]}'
+        xgboost_corrector = XGBoostTemperatureCorrector()
+        if os.path.exists(xgb_path):
+            try:
+                xgboost_corrector.load(xgb_path)
+                print(f"   加载XGBoost校正器: {config['xgboost_corrector']}")
+            except Exception as e:
+                print(f"❌ 加载XGBoost校正器失败: {e}")
+                xgboost_corrector = None
+        else:
+            print(f"⚠️ XGBoost校正器文件不存在: {xgb_path}")
+            xgboost_corrector = None
+
+        norm_path = f'{model_dir}/{config["norm_params"]}'
+        if os.path.exists(norm_path):
+            with open(norm_path, 'r', encoding='utf-8') as f:
+                norm_params = json.load(f)
+            print(f"   加载归一化参数: {config['norm_params']}")
+        else:
+            print(f"⚠️ 归一化参数文件不存在: {norm_path}")
+            norm_params = None
+
+        if all(model is not None for model in pinn_models) and xgboost_corrector is not None and norm_params is not None:
+            self.model_dir = model_dir
+            self.pinn_models = pinn_models
+            self.xgboost_corrector = xgboost_corrector
+            self.norm_params = norm_params
+            print("✅ 系统加载完成")
+            return self
+        else:
+            print("❌ 系统组件加载不完整")
+            return None
+
+    def weighted_ensemble_predict(self, X, weights=None):
+        """PINN集成预测"""
+        if weights is None:
+            weights = [0.3, 0.4, 0.3]
+        if self.pinn_models is None or any(model is None for model in self.pinn_models):
+            print("⚠️ PINN模型未加载，无法预测")
+            return None
+        predictions = []
+        for i, model in enumerate(self.pinn_models):
+            pred = model.predict(X, verbose=0, batch_size=256)
+            predictions.append(pred * weights[i])
+        return np.sum(predictions, axis=0) / max(sum(weights), 1e-12)
+
+    def predict(self, X, return_intermediate=False):
+        """级联预测（5输出适配版）"""
+        if self.pinn_models is None or self.xgboost_corrector is None or self.norm_params is None:
+            print("⚠️ 系统未完全加载，无法预测")
+            return None
+
+        Y_pinn_norm = self.weighted_ensemble_predict(X)
+        if Y_pinn_norm is None:
+            return None
+
+        Y_pinn_denorm = denormalize(
+            Y_pinn_norm,
+            self.norm_params['output_means'],
+            self.norm_params['output_stds']
+        )
+
+        Y_corrected_denorm = self.xgboost_corrector.correct(X, Y_pinn_denorm)
+
+        Y_corrected_norm = Y_corrected_denorm.copy()
+        for i in range(Y_corrected_denorm.shape[1]):
+            Y_corrected_norm[:, i] = (
+                (Y_corrected_denorm[:, i] - self.norm_params['output_means'][i]) /
+                self.norm_params['output_stds'][i]
+            )
+
+        if return_intermediate:
+            return {
+                'pinn_pred_norm': Y_pinn_norm,
+                'pinn_pred_denorm': Y_pinn_denorm,
+                'corrected_pred_norm': Y_corrected_norm,
+                'corrected_pred_denorm': Y_corrected_denorm
+            }
+        else:
+            return Y_corrected_norm, Y_corrected_denorm
+
+
+# ============================ 修改后的主函数 ============================
+
+
+
+def convert_to_json_serializable(obj):
+    """递归将numpy类型转换为JSON可序列化的原生Python类型"""
+    import numpy as np
+    if isinstance(obj, dict):
+        return {str(k): convert_to_json_serializable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [convert_to_json_serializable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    return obj
+
+def main():
+    print("🚀 火星探路者号二维流场PINN模型 - XGBoost级联校正系统 v7.3")
+    print("=" * 70)
+
+    print("\n🔍 验证带圆角飞行器坐标定义（改细版）...")
+    if not validate_vehicle_coordinates():
+        print("❌ 飞行器坐标定义有问题，请检查坐标！")
+        return None
+
+    # ==================== 阶段1：训练PINN模型 ====================
+    print("\n1️⃣ 加载数据...")
+    if DEFAULT_MULTI_HEIGHT_FILES:
+        X, Y = load_multi_height_data(DEFAULT_MULTI_HEIGHT_FILES)
+    else:
+        X_xy, Y = load_specific_columns_data()
+        inferred_h = infer_height_from_filename("height_33000.txt") or 33000.0
+        print(f"   未配置多高度文件，单文件模式默认高度 = {inferred_h:.1f} m")
+        X = build_height_augmented_input(X_xy, inferred_h)
+
+    print("\n2️⃣ 数据预处理...")
+    X_norm, Y_norm, norm_params = preprocess_data(X, Y)
+
+    print("\n3️⃣ 划分数据集...")
+    X_train, Y_train, X_val, Y_val, X_test, Y_test = split_data(
+        X_norm, Y_norm, test_ratio=0.2, val_ratio=0.1
+    )
+
+    print("\n4️⃣ 创建混合集成模型...")
+    print("   📊 模型1: 残差连接模型 (保持压力/马赫数预测)")
+    model1 = create_residual_model()
+    print("   📊 模型2: 温度优化模型 (双分支网络)")
+    model2 = create_temperature_optimized_model()
+    print("   📊 模型3: 物理约束模型 (温度特定约束)")
+    model3 = create_physics_constrained_model()
+    models = [model1, model2, model3]
+
+    for i, model in enumerate(models):
+        print(f"   模型{i + 1}参数数量: {model.count_params():,}")
+
+    print("\n5️⃣ 开始渐进式训练...")
+    print("   🔄 训练策略:")
+    print("     阶段1: 纯数据拟合 (30轮)")
+    print("     阶段2: 轻度物理约束 (70轮)")
+    print("     阶段3: 针对性温度优化 (70轮)")
+
+    histories = train_with_progressive_physics(
+        models, X_train, Y_train, X_val, Y_val, norm_params, epochs=170
+    )
+
+    global AUTO_ENSEMBLE_WEIGHTS
+    AUTO_ENSEMBLE_WEIGHTS = optimize_ensemble_weights(models, X_val, Y_val)
+    print(f"\n✅ 已启用验证集自动优化后的集成权重: {AUTO_ENSEMBLE_WEIGHTS}")
+
+    print("\n6️⃣ PINN模型评估...")
+    # PINN集成预测
+    Y_train_pred_pinn = weighted_ensemble_predict(models, X_train)
+    Y_val_pred_pinn = weighted_ensemble_predict(models, X_val)
+    Y_test_pred_pinn = weighted_ensemble_predict(models, X_test)
+
+    print("\n📊 PINN测试集性能:")
+    test_metrics_pinn = evaluate_model(Y_test, Y_test_pred_pinn)
+
+    # ==================== 阶段2：训练XGBoost校正器 ====================
+    print("\n" + "=" * 70)
+    print("🔥 阶段2：训练XGBoost温度校正器")
+    print("=" * 70)
+
+    print("\n7️⃣ 准备XGBoost训练数据...")
+    # 合并训练集和验证集用于XGBoost训练
+    X_train_val = np.vstack([X_train, X_val])
+    Y_train_val = np.vstack([Y_train, Y_val])
+
+    # PINN在训练验证集上的预测
+    Y_train_val_pred_pinn = weighted_ensemble_predict(models, X_train_val)
+
+    # 反归一化
+    def denormalize_batch(data, means, stds):
+        data_denorm = data.copy()
+        for i in range(data.shape[1]):
+            data_denorm[:, i] = data[:, i] * stds[i] + means[i]
+        return data_denorm
+
+    Y_train_val_pred_pinn_denorm = denormalize_batch(Y_train_val_pred_pinn,
+                                                     norm_params['output_means'],
+                                                     norm_params['output_stds'])
+    Y_train_val_denorm = denormalize_batch(Y_train_val,
+                                           norm_params['output_means'],
+                                           norm_params['output_stds'])
+
+    print(f"   当前PINN集成权重: {AUTO_ENSEMBLE_WEIGHTS}")
+    print(f"   XGBoost训练数据量: {len(X_train_val)}个样本")
+    print(
+        f"   PINN温度预测平均误差: {np.mean(np.abs(Y_train_val_denorm[:, 3] - Y_train_val_pred_pinn_denorm[:, 3])):.4f}K")
+
+    print("\n8️⃣ 训练XGBoost温度校正器...")
+    corrector = XGBoostTemperatureCorrector(use_gpu=False, debug=True)
+
+    # 训练XGBoost学习如何校正PINN的温度误差
+    corrector.train(X_train_val, Y_train_val_pred_pinn_denorm, Y_train_val_denorm[:, 3],
+                    n_folds=5, val_ratio=0.2)
+
+    # 保存XGBoost校正器
+    corrector.save(f'{output_dir}/xgboost_temperature_corrector.pkl')
+    print("✅ XGBoost校正器训练完成并保存")
+
+    # ==================== 阶段3：使用简化版校正器保存系统 ====================
+    print("\n" + "=" * 70)
+    print("💾 阶段3：使用简化版校正器保存系统")
+    print("=" * 70)
+
+    print("\n9️⃣ 创建并保存简化版级联系统...")
+    simple_corrector = SimpleCascadedCorrector()
+    simple_corrector.save_system(models, corrector, norm_params, output_dir)
+
+    # 测试重新加载
+    print("\n🔄 测试重新加载系统...")
+    loaded_corrector = SimpleCascadedCorrector()
+    loaded_corrector = loaded_corrector.load_system(output_dir)
+
+    # 测试预测
+    print("\n🔍 测试重新加载后的预测...")
+    if loaded_corrector is not None and loaded_corrector.pinn_models is not None:
+        test_pred = loaded_corrector.predict(X_test[:5])
+        if test_pred is not None:
+            print(f"   测试预测完成，形状: {test_pred[0].shape}")
+    else:
+        print("❌ 无法加载系统，跳过测试预测")
+        return None
+
+    # ==================== 阶段4：评估和可视化 ====================
+    print("\n" + "=" * 70)
+    print("📊 阶段4：评估级联系统性能和生成可视化")
+    print("=" * 70)
+
+    # 使用简化版校正器进行评估
+    if loaded_corrector is not None and loaded_corrector.pinn_models is not None:
+        print("\n🔍 使用简化版校正器评估性能...")
+
+        # 进行级联预测
+        predictions = loaded_corrector.predict(X_test, return_intermediate=True)
+
+        if predictions is None:
+            print("❌ 无法进行预测，跳过评估")
+            return loaded_corrector
+
+        # 反归一化真实值
+        Y_test_denorm = denormalize(Y_test,
+                                    norm_params['output_means'],
+                                    norm_params['output_stds'])
+
+        # 计算PINN原始性能
+        print("\n1. PINN原始预测:")
+        pinn_mae = np.mean(np.abs(Y_test_denorm[:, 3] - predictions['pinn_pred_denorm'][:, 3]))
+        pinn_r2 = r2_score(Y_test_denorm[:, 3], predictions['pinn_pred_denorm'][:, 3])
+
+        # 计算校正后性能
+        print("\n2. PINN+XGBoost校正后:")
+        corrected_mae = np.mean(np.abs(Y_test_denorm[:, 3] - predictions['corrected_pred_denorm'][:, 3]))
+        corrected_r2 = r2_score(Y_test_denorm[:, 3], predictions['corrected_pred_denorm'][:, 3])
+
+        # 计算改善
+        mae_improvement_pct = 100 * (pinn_mae - corrected_mae) / pinn_mae if pinn_mae > 0 else 0
+
+        # 计算准确率（基于范围）
+        temp_range = Y_test_denorm[:, 3].max() - Y_test_denorm[:, 3].min()
+        if temp_range > 0:
+            pinn_accuracy = 100 * (1 - pinn_mae / temp_range)
+            corrected_accuracy = 100 * (1 - corrected_mae / temp_range)
+            accuracy_improvement = corrected_accuracy - pinn_accuracy
+        else:
+            pinn_accuracy = 0
+            corrected_accuracy = 0
+            accuracy_improvement = 0
+
+        print(f"\n🎯 校正效果:")
+        print(f"   PINN原始MAE: {pinn_mae:.4f}K → 校正后MAE: {corrected_mae:.4f}K")
+        print(f"   MAE改善: {mae_improvement_pct:.1f}%")
+        print(f"   原始准确率: {pinn_accuracy:.2f}%")
+        print(f"   校正后准确率: {corrected_accuracy:.2f}%")
+        print(f"   准确率提升: {accuracy_improvement:.2f}%")
+
+        if corrected_accuracy >= 98:
+            print("✅ 达到目标：准确率≥98%")
+        else:
+            print(f"📈 距离98%还差{98 - corrected_accuracy:.2f}%")
+
+        # 保存评估结果
+        evaluation_results = {
+            'pinn_metrics': {
+                'mae': pinn_mae,
+                'r2': pinn_r2,
+                'accuracy': pinn_accuracy
+            },
+            'corrected_metrics': {
+                'mae': corrected_mae,
+                'r2': corrected_r2,
+                'accuracy': corrected_accuracy
+            },
+            'improvement': {
+                'mae_improvement_pct': mae_improvement_pct,
+                'accuracy_improvement': accuracy_improvement,
+                'r2_improvement': corrected_r2 - pinn_r2
+            }
+        }
+
+        # 保存评估结果
+        with open(f'{output_dir}/simplified_evaluation_results.json', 'w', encoding='utf-8') as f:
+            json.dump(convert_to_json_serializable(evaluation_results), f, indent=4, ensure_ascii=False)
+
+        print(f"✅ 评估结果已保存: {output_dir}/simplified_evaluation_results.json")
+
+        # ==================== 生成所有可视化图表 ====================
+        print("\n🎨 开始生成所有可视化图表...")
+
+        try:
+            # 1. 训练历史对比图
+            print("   📈 1. 生成训练历史对比图...")
+            fig_history = plot_training_history_comparison(histories)
+            plt.close(fig_history)
+            print("     ✅ 训练历史对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 训练历史对比图生成失败: {e}")
+
+        try:
+            # 2. PINN原始预测云图（新增！）
+            print("   🌤️ 2. 生成PINN原始预测云图...")
+            generate_cloud_chart_pinn_original(models, X_test, Y_test, norm_params,
+                                               grid_resolution=256, title_prefix="PINN原始预测")
+            print("     ✅ PINN原始预测云图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ PINN原始预测云图生成失败: {e}")
+
+        try:
+            # 3. 模型性能柱状图
+            print("   📊 2. 生成模型性能柱状图...")
+            fig_perf = plot_model_performance_bar(models, X_test, Y_test, norm_params)
+            plt.close(fig_perf)
+            print("     ✅ 模型性能柱状图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 模型性能柱状图生成失败: {e}")
+
+        try:
+            # 4. PINN原始预测的二维等高线图
+            print("   🗺️ 3. 生成PINN原始预测二维等高线图...")
+            fig_2d = plot_2d_contour_fixed(X_test, Y_test, Y_test_pred_pinn, norm_params, "PINN原始预测")
+            plt.close(fig_2d)
+            print("     ✅ PINN原始预测二维等高线图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ PINN原始预测二维等高线图生成失败: {e}")
+
+        try:
+            # 5. 校正后预测的二维等高线图
+            print("   🗺️ 4. 生成校正后预测二维等高线图...")
+            fig_2d_corrected = plot_2d_contour_fixed(X_test, Y_test, predictions['corrected_pred_norm'], norm_params,
+                                                     "校正后预测")
+            plt.close(fig_2d_corrected)
+            print("     ✅ 校正后预测二维等高线图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 校正后预测二维等高线图生成失败: {e}")
+
+        try:
+            # 6. 等高线对比图
+            print("   🗺️ 5. 生成等高线对比图...")
+            fig_contour = plot_contour_plots_fixed(X_test, Y_test, predictions['corrected_pred_norm'], norm_params,
+                                                   "校正后预测")
+            plt.close(fig_contour)
+            print("     ✅ 等高线对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 等高线对比图生成失败: {e}")
+
+        try:
+            # 7. 温度预测对比图
+            print("   🌡️ 6. 生成温度预测对比图...")
+            fig_temp = plot_temperature_comparison_fixed(models, X_test, Y_test, norm_params)
+            plt.close(fig_temp)
+            print("     ✅ 温度预测对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 温度预测对比图生成失败: {e}")
+
+        try:
+            # 8. 散点对比图
+            print("   📈 7. 生成散点对比图...")
+            fig_scatter = plot_comparison_scatter_fixed(X_test, Y_test, predictions['corrected_pred_norm'], norm_params,
+                                                        "校正后预测")
+            plt.close(fig_scatter)
+            print("     ✅ 散点对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 散点对比图生成失败: {e}")
+
+        try:
+            # 9. 绝对误差云图
+            print("   ☁️ 8. 生成绝对误差云图...")
+            fig_error = plot_absolute_error_cloud(models, X_test, Y_test, norm_params)
+            plt.close(fig_error)
+            print("     ✅ 绝对误差云图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 绝对误差云图生成失败: {e}")
+
+        try:
+            # 10. 流场云图（带飞行器）
+            print("   🌤️ 9. 生成流场云图（带飞行器）...")
+            fig_cloud = generate_cloud_chart_with_vehicle_only(models, X_test, Y_test, norm_params, title_prefix="校正后预测")
+            plt.close(fig_cloud)
+            print("     ✅ 流场云图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 流场云图生成失败: {e}")
+
+        try:
+            # 11. 级联校正对比图
+            print("   🔄 10. 生成级联校正对比图...")
+            fig_cascade = visualize_cascaded_correction_comparison(loaded_corrector, X_test, Y_test, norm_params)
+            plt.close(fig_cascade)
+            print("     ✅ 级联校正对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 级联校正对比图生成失败: {e}")
+
+        try:
+            # 12. XGBoost校正效果分析图
+            print("   📊 11. 生成XGBoost校正效果分析图...")
+            # 使用训练验证集评估校正效果
+            corrector.evaluate_correction_effect(X_train_val, Y_train_val_pred_pinn_denorm, Y_train_val_denorm[:, 3])
+            print("     ✅ XGBoost校正效果分析图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ XGBoost校正效果分析图生成失败: {e}")
+
+        try:
+            # 13. 数据诊断图（如果需要）
+            print("   🔍 12. 生成数据诊断图...")
+            fig_diagnose = diagnose_plotting_issue(X_test, Y_test, predictions['corrected_pred_norm'], norm_params)
+            plt.close(fig_diagnose)
+            print("     ✅ 数据诊断图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 数据诊断图生成失败: {e}")
+
+        try:
+            # 14. 训练集和测试集R²对比图（新增！）
+            print("   📊 14. 生成训练集和测试集R²对比图（全变量）...")
+            fig_r2 = plot_r2_comparison_training_test(
+                loaded_corrector, X_train, Y_train, X_test, Y_test, norm_params, output_dir
+            )
+            if fig_r2 is not None:
+                plt.close(fig_r2[0])
+                plt.close(fig_r2[1])
+                plt.close(fig_r2[2])
+            print("     ✅ 训练集和测试集R²对比图生成完成")
+        except Exception as e:
+            print(f"     ⚠️ R²对比图生成失败: {e}")
+
+        try:
+            print("   📍 15. 生成按高度分层R²评估...")
+            evaluate_model_by_height(models, loaded_corrector, X_test, Y_test, norm_params, predictions)
+            print("     ✅ 按高度分层R²评估生成完成")
+        except Exception as e:
+            print(f"     ⚠️ 按高度分层R²评估生成失败: {e}")
+
+        print("\n✅ 所有可视化图表生成完成！")
+
+        # 生成简单的可视化校正效果对比图
+        print("\n📊 生成简化版可视化校正效果对比...")
+        try:
+            fig = plt.figure(figsize=(15, 10))
+
+            # 温度对比图
+            ax1 = plt.subplot(2, 3, 1)
+            sc1 = ax1.scatter(X_test[:, 0], X_test[:, 1], c=Y_test_denorm[:, 3],
+                              cmap='coolwarm', s=10, alpha=0.8)
+            plt.colorbar(sc1, ax=ax1, label='真实温度 (K)')
+            ax1.set_title('真实温度分布')
+            ax1.set_xlabel('x坐标 (归一化)')
+            ax1.set_ylabel('y坐标 (归一化)')
+            ax1.grid(True, alpha=0.3)
+
+            ax2 = plt.subplot(2, 3, 2)
+            sc2 = ax2.scatter(X_test[:, 0], X_test[:, 1], c=predictions['pinn_pred_denorm'][:, 3],
+                              cmap='coolwarm', s=10, alpha=0.8)
+            plt.colorbar(sc2, ax=ax2, label='PINN预测温度 (K)')
+            ax2.set_title('PINN预测温度')
+            ax2.set_xlabel('x坐标 (归一化)')
+            ax2.set_ylabel('y坐标 (归一化)')
+            ax2.grid(True, alpha=0.3)
+
+            ax3 = plt.subplot(2, 3, 3)
+            sc3 = ax3.scatter(X_test[:, 0], X_test[:, 1], c=predictions['corrected_pred_denorm'][:, 3],
+                              cmap='coolwarm', s=10, alpha=0.8)
+            plt.colorbar(sc3, ax=ax3, label='校正后温度 (K)')
+            ax3.set_title('校正后温度')
+            ax3.set_xlabel('x坐标 (归一化)')
+            ax3.set_ylabel('y坐标 (归一化)')
+            ax3.grid(True, alpha=0.3)
+
+            # 误差对比
+            ax4 = plt.subplot(2, 3, 4)
+            pinn_error = np.abs(Y_test_denorm[:, 3] - predictions['pinn_pred_denorm'][:, 3])
+            sc4 = ax4.scatter(X_test[:, 0], X_test[:, 1], c=pinn_error,
+                              cmap='Reds', s=10, alpha=0.8)
+            plt.colorbar(sc4, ax=ax4, label='PINN误差 (K)')
+            ax4.set_title(f'PINN误差\nMAE = {pinn_mae:.2f}K')
+            ax4.set_xlabel('x坐标 (归一化)')
+            ax4.set_ylabel('y坐标 (归一化)')
+            ax4.grid(True, alpha=0.3)
+
+            ax5 = plt.subplot(2, 3, 5)
+            corrected_error = np.abs(Y_test_denorm[:, 3] - predictions['corrected_pred_denorm'][:, 3])
+            sc5 = ax5.scatter(X_test[:, 0], X_test[:, 1], c=corrected_error,
+                              cmap='Reds', s=10, alpha=0.8)
+            plt.colorbar(sc5, ax=ax5, label='校正后误差 (K)')
+            ax5.set_title(f'校正后误差\nMAE = {corrected_mae:.2f}K')
+            ax5.set_xlabel('x坐标 (归一化)')
+            ax5.set_ylabel('y坐标 (归一化)')
+            ax5.grid(True, alpha=0.3)
+
+            # 误差直方图
+            ax6 = plt.subplot(2, 3, 6)
+            ax6.hist(pinn_error, bins=50, alpha=0.5, label='PINN误差', color='blue')
+            ax6.hist(corrected_error, bins=50, alpha=0.5, label='校正后误差', color='red')
+            ax6.set_xlabel('绝对误差 (K)')
+            ax6.set_ylabel('频数')
+            ax6.set_title('误差分布对比')
+            ax6.legend()
+            ax6.grid(True, alpha=0.3)
+
+            plt.suptitle('简化版级联校正系统性能评估', fontsize=16)
+            plt.tight_layout()
+
+            # 保存图像
+            save_path = f'{output_dir}/simplified_correction_evaluation.png'
+            plt.savefig(save_path, dpi=300, bbox_inches='tight')
+            plt.close()
+            print(f"✅ 简化版可视化结果已保存: {save_path}")
+        except Exception as e:
+            print(f"⚠️ 简化版可视化生成失败: {e}")
+
+    # 保存其他必要文件
+    print("\n📁 保存其他必要文件...")
+
+    # 保存归一化参数（已保存）
+    print("   已保存归一化参数")
+
+    # 生成使用说明
+    print("\n📋 生成使用说明...")
+    usage_guide = f"""
+简化版级联校正系统使用说明
+==========================
+
+系统组件:
+1. PINN模型 (3个)
+   - pinn_model_1.keras
+   - pinn_model_2.keras
+   - pinn_model_3.keras
+2. XGBoost校正器: xgboost_corrector.pkl
+3. 归一化参数: norm_params.json
+4. 系统配置: system_config.json
+
+使用方法:
+1. 加载系统:
+   corrector = SimpleCascadedCorrector()
+   corrector.load_system('{output_dir}')
+
+2. 进行预测:
+   # 只获取最终结果
+   Y_pred_norm, Y_pred_denorm = corrector.predict(X_new)
+
+   # 获取中间结果
+   predictions = corrector.predict(X_new, return_intermediate=True)
+   # predictions包含:
+   #   - pinn_pred_norm: PINN归一化预测
+   #   - pinn_pred_denorm: PINN反归一化预测
+   #   - corrected_pred_norm: 校正后归一化预测
+   #   - corrected_pred_denorm: 校正后反归一化预测
+
+3. 评估性能:
+   # 计算MAE
+   mae = np.mean(np.abs(Y_true - predictions['corrected_pred_denorm'][:, 3]))
+
+   # 计算R²
+   r2 = r2_score(Y_true, predictions['corrected_pred_denorm'][:, 3])
+
+系统优势:
+1. 避免pickle序列化问题
+2. 组件独立，易于维护
+3. 支持增量更新
+4. 兼容性好
+
+注意: 确保所有组件文件在同一目录下
+
+可视化图表清单:
+1. 2d_contour_plot.png - 二维等高线图
+2. contour_comparison.png - 等高线对比图
+3. model_performance_bar.png - 模型性能柱状图
+4. temperature_comparison.png - 温度预测对比图
+5. training_history_comparison.png - 训练历史对比图
+6. cloud_chart_with_vehicle.png - 流场云图
+7. scatter_comparison.png - 散点对比图
+8. absolute_error_cloud.png - 绝对误差云图
+9. cascaded_correction_comparison.png - 级联校正对比图
+10. correction_effect_analysis.png - XGBoost校正效果分析图
+11. data_diagnostic_plot.png - 数据诊断图
+12. simplified_correction_evaluation.png - 简化版校正评估图
+13. vehicle_mask_visualization.png - 飞行器掩码可视化图
+"""
+
+    with open(f'{output_dir}/usage_guide.txt', 'w', encoding='utf-8') as f:
+        f.write(usage_guide)
+
+    print(f"✅ 使用说明已保存: {output_dir}/usage_guide.txt")
+
+    print("\n" + "=" * 70)
+    print("🎉 训练完成！简化版PINN+XGBoost级联校正系统 🎉")
+    print("=" * 70)
+
+    print(f"\n📁 所有结果已保存到: {output_dir}/")
+
+    print(f"\n💡 系统文件清单:")
+    print(f"   1. system_config.json - 系统配置文件")
+    print(f"   2. pinn_model_[1-3].keras - PINN模型文件（Keras 3格式）")
+    print(f"   3. xgboost_corrector.pkl - XGBoost校正器")
+    print(f"   4. norm_params.json - 归一化参数")
+    print(f"   5. simplified_evaluation_results.json - 评估结果")
+    print(f"   6. usage_guide.txt - 使用说明")
+    print(f"\n💡 可视化图表清单:")
+    print(f"   1. 二维等高线图 (2d_contour_plot.png)")
+    print(f"   2. PINN原始预测云图 (cloud_chart_pinn_original.png) - 新增！")
+    print(f"   3. PINN预测与真实值对比图 (pinn_vs_truth_comparison.png) - 新增！")
+    print(f"   4. 等高线对比图 (contour_comparison.png)")
+    print(f"   5. 模型性能柱状图 (model_performance_bar.png)")
+    print(f"   6. 温度预测对比图 (temperature_comparison.png)")
+    print(f"   7. 训练历史对比图 (training_history_comparison.png)")
+    print(f"   8. 流场云图 (cloud_chart_with_vehicle.png)")
+    print(f"   9. 散点对比图 (scatter_comparison.png)")
+    print(f"   10. 绝对误差云图 (absolute_error_cloud.png)")
+    print(f"   11. 级联校正对比图 (cascaded_correction_comparison.png)")
+    print(f"   12. XGBoost校正效果分析图 (correction_effect_analysis.png)")
+    print(f"   13. 数据诊断图 (data_diagnostic_plot.png)")
+    print(f"   14. 简化版校正评估图 (simplified_correction_evaluation.png)")
+    print(f"   15. 飞行器掩码可视化图 (vehicle_mask_visualization.png)")
+
+    print(f"\n✅ 简化版系统创建完成！可以使用以下代码加载:")
+    print(f"   corrector = SimpleCascadedCorrector()")
+    print(f"   corrector.load_system('{output_dir}')")
+
+    return loaded_corrector
+
+
+# ============================ 主程序入口 ============================
+
+if __name__ == "__main__":
+    # 运行主函数
+    cascaded_corrector = main()
+
+    if cascaded_corrector is not None:
+        print(f"\n✅ 简化版级联系统训练完成！")
+        print(f"   系统加载成功，可以正常使用")
+    else:
+        print(f"\n❌ 系统训练或加载失败")
+
+    print(f"\n🎯 后续使用:")
+    print(f"   1. 将整个 '{output_dir}' 目录复制到部署环境")
+    print(f"   2. 使用 SimpleCascadedCorrector.load_system('{output_dir}') 加载系统")
+    print(f"   3. 使用 corrector.predict(X_new) 进行预测")
